@@ -3820,6 +3820,82 @@ test("prepareReadiness: an unconfirmed daemon shutdown keeps the index at its or
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index still lies at its original path with its original bytes");
 });
 
+test("prepareReadiness: an unconfirmed daemon stop skips the delete and records nothing, so the next pass rebuilds once the shutdown is provable", async (t) => {
+	const cwd = dir(t, "update-daemon-unconfirmed-retry");
+	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const registry = dir(t, "update-daemon-unconfirmed-retry-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	// A live daemon for the project with no signal handler of its own: it obeys the first real
+	// stop signal on POSIX and a confirmed taskkill /F on Windows. While the tree-kill seam below
+	// is installed nothing reaches it at all: the seam answers unconfirmed and signals nothing,
+	// on every host, so the stop wait can never prove it gone.
+	const daemonChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
+	t.after(() => {
+		try {
+			process.kill(daemonChild.pid, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	});
+	assert.ok(daemonChild.pid !== undefined, "the daemon spawned");
+	fakeRegistryRecord(registry, cwd, socket, daemonChild.pid);
+	setTreeKillSeamForTests({
+		platform: () => "win32",
+		windowsKill: (_pid, onKilled) => onKilled(false),
+	});
+	t.after(() => setTreeKillSeamForTests(undefined));
+	const locks = dir(t, "update-daemon-unconfirmed-retry-locks");
+	const update = updatedCheck("1.6.3", "1.6.4");
+	const runs: string[] = [];
+	const folderGoneAtInit: boolean[] = [];
+	const events: unknown[] = [];
+	const pass = (): ReadinessInput => fakeInput(cwd, {
+		registryDir: registry,
+		locksDir: locks,
+		installCheck: noInstallCheck,
+		updateCheck: update,
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				folderGoneAtInit.push(!existsSync(join(cwd, ".codegraph")));
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+		onIndexed: (report) => events.push({ ...report }),
+	});
+	const unproven = await prepareReadiness(pass());
+	assert.deepEqual(unproven, { action: "sync", ok: true, warm: "ok" }, "an unproven shutdown skips the delete: the index keeps its plan and the ordinary sync runs");
+	assert.deepEqual(runs, ["sync -q"], "no replacement init ran beside a daemon nobody proved gone");
+	assert.deepEqual(events, [{ action: "sync", ok: true, daemonAlive: true }], "the daemon was live, and no update rides the report: nothing was rebuilt");
+	assert.equal(existsSync(join(cwd, ".codegraph")), true, "the .codegraph folder was not deleted");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index bytes never moved");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the init lease the pass took went back: nothing is fenced by a pass that deleted nothing");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence went back with it");
+	// The stop is provable now (the real kill reaches the daemon), so the next pass runs the
+	// delete and the fresh init the first deferred, and only that pass records the rebuild.
+	setTreeKillSeamForTests(undefined);
+	const rebuilt = await prepareReadiness(pass());
+	assert.deepEqual(rebuilt, { action: "init", ok: true, warm: "ok" }, "the next pass rebuilds once the shutdown is provable");
+	assert.deepEqual(runs.slice(1), ["init -y"], "the rebuild is exactly the fresh init: no sync on the deleted index");
+	assert.deepEqual(folderGoneAtInit, [true], "the old .codegraph folder was deleted before the fresh init started");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the old index");
+	assert.deepEqual(events.slice(1), [{ action: "init", ok: true, initAttempts: 1, update: { from: "1.6.3", to: "1.6.4" } }], "the update rides the report of the pass that rebuilt, not of the one that stood down");
+	// The once-per-process record: the memoized update check replays the same from/to on every
+	// pass, so only the record the rebuild just wrote keeps this next pass from deleting the
+	// fresh index again.
+	const replayed = await prepareReadiness(pass());
+	assert.deepEqual(replayed, { action: "sync", ok: true, warm: "ok" }, "the recorded rebuild is not replayed: the fresh index keeps its plan");
+	assert.deepEqual(runs, ["sync -q", "init -y", "sync -q"], "one rebuild across the three passes: the other two run the ordinary sync");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the fresh index survived the pass that found the rebuild recorded");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the init lease is released once the rebuild ends");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence is released once the rebuild ends");
+});
+
 test("prepareReadiness: only an ESRCH probe counts a signalled daemon gone — an EPERM answer keeps the index in place", async (t) => {
 	const cwd = dir(t, "update-daemon-eperm");
 	writeDb(cwd);
@@ -3971,6 +4047,62 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 	assert.deepEqual(second, { action: "init", ok: true, warm: "ok" }, "with no refresh owning the project the forced rebuild proceeds");
 	assert.deepEqual(runs, ["init -y"], "the deferred rebuild ran exactly its replacement init");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the old index");
+});
+
+test("prepareReadiness: a version-changing update whose init lease another live session holds removes nothing and records no rebuild", async (t) => {
+	// S7.3 precondition: the session must hold the init lease before anything is deleted. Another
+	// live session holds it here (its token names a live pid), so the forced reindex never reaches
+	// the delete: the index keeps its plan and its bytes, the ordinary sync runs, and no completed
+	// rebuild is recorded for the update. The next pass proves that last point: with the lease free
+	// it still owes, and runs, the delete and the fresh init.
+	const cwd = dir(t, "update-lease-foreign");
+	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const locks = dir(t, "update-lease-foreign-locks");
+	const initLock = lockPathFor(cwd, "init", locks);
+	writeFileSync(initLock, JSON.stringify({ kind: "init", pid: process.pid, startedAt: Date.now(), expiresAt: Date.now() + 600_000 }));
+	assert.equal(readLeaseVerdict(initLock), "held-live", "the fixture: another session's init lease is live");
+	const update = updatedCheck("1.6.3", "1.6.4");
+	const runs: string[] = [];
+	const folderGoneAtInit: boolean[] = [];
+	const events: unknown[] = [];
+	const pass = (): ReadinessInput => fakeInput(cwd, {
+		locksDir: locks,
+		installCheck: noInstallCheck,
+		updateCheck: update,
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				folderGoneAtInit.push(!existsSync(join(cwd, ".codegraph")));
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+		onIndexed: (report) => events.push({ ...report }),
+	});
+	const held = await prepareReadiness(pass());
+	assert.deepEqual(held, { action: "sync", ok: true, warm: "ok" }, "without the init lease the update removes nothing: the index keeps its plan and the ordinary sync runs");
+	assert.deepEqual(runs, ["sync -q"], "no init ran: the ordinary sync is the only command");
+	assert.equal(existsSync(join(cwd, ".codegraph")), true, "the .codegraph folder was not deleted under the other session's lease");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index bytes never moved");
+	assert.equal(readLeaseVerdict(initLock), "held-live", "the foreign init lease is never stolen");
+	assert.deepEqual(events, [{ action: "sync", ok: true, daemonAlive: false }], "no update rides the report: nothing was rebuilt");
+	// The other session's init ended and its token is gone. The update check replays the same
+	// from/to on every pass, so a rebuild recorded by the pass above would be replayed as done;
+	// instead the next pass takes the lease and runs the delete and the fresh init it deferred.
+	rmSync(initLock, { force: true });
+	const rebuilt = await prepareReadiness(pass());
+	assert.deepEqual(rebuilt, { action: "init", ok: true, warm: "ok" }, "the next pass runs the rebuild the lease denied the first");
+	assert.deepEqual(runs, ["sync -q", "init -y"], "the rebuild is exactly the fresh init: no sync on the deleted index");
+	assert.deepEqual(folderGoneAtInit, [true], "the old .codegraph folder was deleted before the fresh init started");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the old index");
+	assert.deepEqual(events, [
+		{ action: "sync", ok: true, daemonAlive: false },
+		{ action: "init", ok: true, initAttempts: 1, update: { from: "1.6.3", to: "1.6.4" } },
+	], "the update rides the report of the pass that rebuilt, not of the one that stood down");
+	assert.equal(readLeaseVerdict(initLock), "free", "the init lease is released once the rebuild ends");
 });
 
 test("prepareReadiness: a failed delete fails open: both leases go back and the ordinary sync runs", async (t) => {
