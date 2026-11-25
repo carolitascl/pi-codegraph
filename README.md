@@ -10,8 +10,8 @@ Standalone local Pi package: the CodeGraph runtime, the `codegraph` tool and the
 ## Layout
 
 - `src/index.ts`: extension entry point (the `pi.extensions` manifest entry).
-- `src/codegraph-tools.ts`: the `codegraph` tool and its session wiring.
-- `src/codegraph-first-gate.ts`: the codegraph-first gates.
+- `src/extensions/codegraph-tools.ts`: the `codegraph` tool and its session wiring.
+- `src/extensions/codegraph-first-gate.ts`: the codegraph-first gates.
 - `src/lib/`: the runtime modules (daemon, leases, readiness, seeding, update, mcp.json exposure, canonical roots, CLI resolution, worktree identity).
 - `tests/`: behavior tests, run with `bun test`.
 
