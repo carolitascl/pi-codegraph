@@ -3374,6 +3374,40 @@ test("spawnCodegraph: POSIX spawns the plain argument vector and never consults 
 	assert.equal(recorded.resolutions, 0, "S11: the resolver is consulted on win32 only");
 	assert.deepEqual(recorded.calls, [{ command: "codegraph", args: ["sync", "-q"], options: { cwd: tmpdir(), env: process.env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] } }]);
 });
+test("prepareReadiness: a version-changing update deletes .codegraph outright and a fresh init rebuilds it — no .codegraph.pre-update-reindex ever exists", async (t) => {
+	const cwd = dir(t, "update-delete");
+	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "daemon.log"), "old daemon log");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const runs: string[] = [];
+	const indexDirAtInit: boolean[] = [];
+	const asideCopyAtInit: boolean[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		locksDir: dir(t, "update-delete-locks"),
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				// Sampled at the replacement init's start — the first moment after the old folder
+				// left its path: it was deleted outright, and no renamed-aside copy of it exists.
+				indexDirAtInit.push(existsSync(join(cwd, ".codegraph")));
+				asideCopyAtInit.push(existsSync(join(cwd, ".codegraph.pre-update-reindex")));
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" }, "the forced reindex is an ordinary init for the rest of the flow");
+	assert.deepEqual(runs, ["init -y"], "a fresh init ran, and it is the only command: no sync on the deleted index");
+	assert.deepEqual(indexDirAtInit, [false], "the .codegraph directory is deleted when the fresh init starts");
+	assert.deepEqual(asideCopyAtInit, [false], "no .codegraph.pre-update-reindex exists while the rebuild runs");
+	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "no .codegraph.pre-update-reindex exists afterwards");
+	assert.equal(existsSync(join(cwd, ".codegraph", "daemon.log")), false, "the old folder's other artifacts went with it: the rebuilt folder holds only what the fresh init created");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the database is the fresh init's, not the old one moved back");
+});
+
 test("prepareReadiness: an update this session stops the project daemon, removes the whole .codegraph folder, and re-inits under the init lock", async (t) => {
 	const cwd = dir(t, "update-reindex");
 	writeDb(cwd);
@@ -3443,7 +3477,7 @@ test("prepareReadiness: an update this session stops the project daemon, removes
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the removed folder");
 	assert.deepEqual(events, [{ action: "init", ok: true, initAttempts: 1, update: { from: "1.6.3", to: "1.6.4" } }], "the onIndexed report says the reindex came from an update");
 	assert.deepEqual(daemonDeadAtRemoval, [true], "the daemon had already exited at the removal boundary: shutdown completed before .codegraph went, not merely before the flow returned");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the successful rebuild leaves no recoverable backup behind");
+	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "no renamed-aside copy of the old folder exists afterwards: it was deleted outright");
 });
 
 test("prepareReadiness: a completed update reindex is not replayed for the same project", async (t) => {
@@ -3489,7 +3523,7 @@ test("prepareReadiness: a completed update reindex is not replayed for the same 
 	assert.deepEqual(otherRuns, ["init -y"]);
 });
 
-test("prepareReadiness: a failed rebuild keeps the update reindex eligible", async (t) => {
+test("prepareReadiness: a failed rebuild leaves the workspace without an index and the next pass initializes it again", async (t) => {
 	const cwd = dir(t, "update-reindex-retry");
 	writeDb(cwd);
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
@@ -3511,16 +3545,17 @@ test("prepareReadiness: a failed rebuild keeps the update reindex eligible", asy
 	}));
 	assert.equal(first.ok, false, "the replacement init failed");
 	assert.equal(initRuns, INIT_RETRY_COUNT + 1, "the first pass exhausted its silent retries");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the failed rebuild restored the old index");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false, "no rollback: the deleted index stays deleted and the failed rebuild produced nothing");
 	const second = await prepareReadiness(fakeInput(cwd, {
 		locksDir: locks,
 		installCheck: noInstallCheck,
 		updateCheck: updatedCheck("1.6.3", "1.6.4"),
 		run: failingInit,
 	}));
+	assert.equal(second.action, "init", "the second pass reaches the absent database through the ordinary init, which is allowed when the database is absent");
 	assert.equal(second.ok, false);
-	assert.equal(initRuns, 2 * (INIT_RETRY_COUNT + 1), "the second pass stays eligible: a failed rebuild is not a completed one");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the old index survived both passes");
+	assert.equal(initRuns, 2 * (INIT_RETRY_COUNT + 1), "the second pass initializes again: a failed rebuild is not a completed one");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false, "still no index after the second failed pass: nothing was restored");
 });
 
 test("prepareReadiness: a child stands down before the update reindex removes a published index", async (t) => {
@@ -3574,24 +3609,6 @@ test("prepareReadiness: the update reindex preflights the replacement init and k
 	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "no rebuild can follow: the index keeps its plan and the ordinary sync runs");
 	assert.deepEqual(runs, ["sync -q"]);
 	assert.equal(readFileSync(join(percentPath, ".codegraph", "codegraph.db"), "utf8"), "index", "the index was left untouched");
-});
-
-test("prepareReadiness: the update reindex restores the old index when the replacement init fails", async (t) => {
-	const cwd = dir(t, "update-restore");
-	writeDb(cwd);
-	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
-	writeFileSync(join(cwd, ".codegraph", "daemon.log"), "old daemon log");
-	writeFileSync(join(cwd, "package.json"), "{}\n");
-	const result = await prepareReadiness(fakeInput(cwd, {
-		locksDir: dir(t, "update-restore-locks"),
-		installCheck: noInstallCheck,
-		updateCheck: updatedCheck("1.6.3", "1.6.4"),
-		run: async (args) => args[0] !== "init",
-	}));
-	assert.deepEqual(result, { action: "init", ok: false, warm: "skipped" }, "the replacement init failed");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the old index came back: the failed rebuild did not lose it");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "daemon.log"), "utf8"), "old daemon log", "the whole old folder was restored, not only the database");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the recovery consumed its backup: no orphaned copy stays beside the index");
 });
 
 test("prepareReadiness: a delayed daemon shutdown delays the removal until the daemon is gone", async (t) => {
@@ -3801,7 +3818,6 @@ test("prepareReadiness: an unconfirmed daemon shutdown keeps the index at its or
 	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "no rebuild follows an unproven shutdown: the index keeps its plan and the ordinary sync runs");
 	assert.deepEqual(runs, ["sync -q"], "no replacement init ran beside a daemon nobody proved gone");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index still lies at its original path with its original bytes");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "nothing was moved aside: no backup exists");
 });
 
 test("prepareReadiness: only an ESRCH probe counts a signalled daemon gone — an EPERM answer keeps the index in place", async (t) => {
@@ -3860,141 +3876,59 @@ test("prepareReadiness: only an ESRCH probe counts a signalled daemon gone — a
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index still lies at its original path");
 });
 
-test("prepareReadiness: a partial replacement index never retires the forced-reindex backup", async (t) => {
-	const cwd = dir(t, "update-partial-init");
-	writeDb(cwd);
-	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
-	writeFileSync(join(cwd, "package.json"), "{}\n");
-	const locks = dir(t, "update-partial-init-locks");
-	const update = updatedCheck("1.6.3", "1.6.4");
-	const runs: string[] = [];
-	const first = await prepareReadiness(fakeInput(cwd, {
-		locksDir: locks,
-		installCheck: noInstallCheck,
-		updateCheck: update,
-		run: async (args) => {
-			runs.push(args.join(" "));
-			if (args[0] === "init") {
-				// init created its directory and died before the database: the partial shape.
-				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
-				return false;
-			}
-			return true;
-		},
-	}));
-	assert.equal(first.ok, false, "the replacement init failed every attempt");
-	const backupDb = join(cwd, ".codegraph.pre-update-reindex", "codegraph.db");
-	assert.ok(existsSync(backupDb), "the only proven-good copy survives the partial init: the backup was not retired");
-	assert.equal(readFileSync(backupDb, "utf8"), "old-index", "the backup holds the old index bytes, recoverable for the retry");
-	assert.equal(existsSync(join(cwd, ".codegraph", "codegraph.db")), false, "the partial directory still sits at the index path, its absent database unconfirmed");
-	// The retry: the transition was never marked complete, and once a later pass builds a
-	// confirmed replacement the backup is retired beside it.
-	const second = await prepareReadiness(fakeInput(cwd, {
-		locksDir: locks,
-		installCheck: noInstallCheck,
-		updateCheck: update,
-		run: async (args) => {
-			runs.push(args.join(" "));
-			if (args[0] === "init") {
-				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
-				return true;
-			}
-			return true;
-		},
-	}));
-	assert.equal(second.ok, true, "the retry rebuilds: a failed rebuild never counted as completed");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the confirmed replacement retired the backup");
-});
-
-test("prepareReadiness: the forced reindex holds the init lease from before the move aside until the backup settles", async (t) => {
+test("prepareReadiness: the forced reindex holds the init lease through the replacement init and fences refreshes until the pass ends", async (t) => {
 	const cwd = dir(t, "update-reindex-fence");
 	writeDb(cwd);
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
 	writeFileSync(join(cwd, "package.json"), "{}\n");
 	const locks = dir(t, "update-reindex-fence-locks");
 	let seedCalled = false;
-	let leaseTakenAtSeed = false;
-	let leaseTakenAtWarm = false;
-	let moveAsideSawIndex = false;
-	let leaseVerdictAtMoveAside = "never-sampled";
+	let leaseHeldAtInit = false;
+	let indexGoneAtInit = false;
+	let refreshStartedAtWarm = false;
 	const result = await prepareReadiness(fakeInput(cwd, {
 		locksDir: locks,
 		installCheck: noInstallCheck,
 		updateCheck: updatedCheck("1.6.3", "1.6.4"),
-		onReindexMoveAside: () => {
-			// The move boundary: the old index must still sit at its path, and the init lease
-			// the pass took before moving anything must fence a racing session's acquisition
-			// right here — sampled through the same verdict the lease itself answers to.
-			moveAsideSawIndex = indexState(cwd) === "present";
-			leaseVerdictAtMoveAside = readLeaseVerdict(lockPathFor(cwd, "init", locks));
-		},
 		seed: async () => {
 			seedCalled = true;
-			// A racing session inside the seed window: it sees the emptied path and takes the init
-			// lease for itself — possible only when the move-aside ran unfenced.
-			const lock = await acquireInitLock(cwd, { locksDir: locks, waitMs: 100 });
-			if (lock.outcome === "acquired") {
-				leaseTakenAtSeed = true;
-				lock.release();
-			}
 			return { outcome: "deferred" };
 		},
 		warm: async () => {
-			// The settlement window: after the replacement init finished but before the backup
-			// settled, an unfenced lease could be taken by a racing init that the pending
-			// retirement or restore would then land underneath.
-			const lock = await acquireInitLock(cwd, { locksDir: locks, waitMs: 100 });
-			if (lock.outcome === "acquired") {
-				leaseTakenAtWarm = true;
-				lock.release();
+			// The warm-up window: the replacement init is over, but the pass that deleted the old
+			// index still holds its sync-lease fence — a racing daemonless refresh must not start
+			// under the pass that is rebuilding the index.
+			const refresh = tryAcquireSyncLease(cwd, locks);
+			if (refresh !== undefined) {
+				refreshStartedAtWarm = true;
+				refresh.release();
 			}
 			return true;
 		},
 		run: async (args) => {
 			if (args[0] === "init") {
+				// The replacement init runs under the init lease this pass took before the delete,
+				// and the old folder is already gone when it starts.
+				const token = JSON.parse(readFileSync(lockPathFor(cwd, "init", locks), "utf8")) as { pid: number };
+				leaseHeldAtInit = token.pid === process.pid;
+				indexGoneAtInit = !existsSync(join(cwd, ".codegraph"));
 				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
 				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
 			}
 			return true;
 		},
 	}));
-	assert.equal(moveAsideSawIndex, true, "the boundary probe fired while the old index still sat at its path: it samples the rename, not its aftermath");
-	assert.equal(leaseVerdictAtMoveAside, "held-live", "the init lease is already held at the move boundary: a rename before its acquisition cannot pass this test");
+	assert.equal(leaseHeldAtInit, true, "the replacement init runs under this pass's init lease");
+	assert.equal(indexGoneAtInit, true, "the old folder is deleted before the replacement init starts");
 	assert.equal(seedCalled, false, "no seed path runs under the reindex lease: it would re-acquire the init lock this pass already holds");
-	assert.equal(leaseTakenAtSeed, false, "the move-aside is fenced: the init lease exists before the old index leaves the path");
-	assert.equal(leaseTakenAtWarm, false, "the backup settles while the lease still fences: no init can start underneath the settlement");
+	assert.equal(refreshStartedAtWarm, false, "the sync-lease fence outlives the replacement init: no refresh starts under the pass that rebuilt the index");
 	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" });
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the settled rebuild left no backup behind");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the init lease is released once the pass ends");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence is released once the pass ends");
 });
 
-test("prepareReadiness: a reload never retires a reindex backup another pass still owns", async (t) => {
-	const cwd = dir(t, "reindex-sweep-fence");
-	// Process A's mid-flight forced reindex: the replacement database already exists, the old
-	// index waits in the backup, and A's sync-lease fence still holds the project — the reload
-	// below must touch neither path.
-	mkdirSync(join(cwd, ".codegraph"), { recursive: true });
-	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "rebuilt");
-	mkdirSync(join(cwd, ".codegraph.pre-update-reindex"), { recursive: true });
-	writeFileSync(join(cwd, ".codegraph.pre-update-reindex", "codegraph.db"), "old-index");
-	const locks = dir(t, "reindex-sweep-fence-locks");
-	const fence = tryAcquireSyncLease(cwd, locks);
-	assert.ok(fence !== undefined, "the stand-in reindex fence holds the project");
-	const first = await prepareReadiness(fakeInput(cwd, { locksDir: locks, reason: "reload" }));
-	assert.deepEqual(first, { action: "none", ok: true, warm: "skipped" }, "the reload skips as ever");
-	assert.equal(readFileSync(join(cwd, ".codegraph.pre-update-reindex", "codegraph.db"), "utf8"), "old-index", "the reload left the owner's backup in place: a pass that holds no fence retires nothing");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "rebuilt", "the replacement the owner is building keeps its path");
-	// The owner exited: no live fence owns the project any more, so the same sweep retires the
-	// orphaned backup beside the confirmed replacement — the crash-recovery path.
-	fence.release();
-	const second = await prepareReadiness(fakeInput(cwd, { locksDir: locks, reason: "reload" }));
-	assert.deepEqual(second, { action: "none", ok: true, warm: "skipped" });
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "with no live fence the backup is an orphan and the sweep retires it");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "rebuilt", "the confirmed replacement keeps its bytes through the sweep");
-});
-
-test("prepareReadiness: an in-flight daemonless refresh defers the forced reindex instead of moving the index under it", async (t) => {
+test("prepareReadiness: an in-flight daemonless refresh defers the forced reindex instead of deleting the index under it", async (t) => {
 	const cwd = dir(t, "update-refresh-fence");
 	writeDb(cwd);
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
@@ -4002,7 +3936,7 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 	const locks = dir(t, "update-refresh-fence-locks");
 	// Session B's daemonless refresh: the sync lease is held with its sync child already
 	// dispatched and no CodeGraph writer lock created yet — the exact window where nothing may
-	// move the index folder out from under the running sync.
+	// delete the index folder out from under the running sync.
 	const refresh = tryAcquireSyncLease(cwd, locks);
 	assert.ok(refresh !== undefined, "the stand-in refresh holds the sync lease");
 	const update = updatedCheck("1.6.3", "1.6.4");
@@ -4018,8 +3952,7 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 	}));
 	assert.deepEqual(first, { action: "sync", ok: true, warm: "skipped" }, "the rebuild deferred: the live refresh reads as held-live and the warm-up stands down");
 	assert.deepEqual(runs, [], "nothing ran under the refresh: no replacement init, no competing sync");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the index was never moved aside while the refresh was in flight");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the old index bytes are untouched");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the old index bytes are untouched: nothing was deleted while the refresh was in flight");
 	// The refresh ended: no refresh owns the project, and the rebuild the update asked for runs.
 	refresh.release();
 	const second = await prepareReadiness(fakeInput(cwd, {
@@ -4038,18 +3971,46 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 	assert.deepEqual(second, { action: "init", ok: true, warm: "ok" }, "with no refresh owning the project the forced rebuild proceeds");
 	assert.deepEqual(runs, ["init -y"], "the deferred rebuild ran exactly its replacement init");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the old index");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the completed rebuild settled its backup away");
 });
 
-test("prepareReadiness: a failed move-aside releases the init lease instead of parking it to its TTL", async (t) => {
-	const cwd = dir(t, "update-move-failed");
+test("prepareReadiness: a failed delete fails open: both leases go back and the ordinary sync runs", async (t) => {
+	// The fixture makes the old index folder undeletable through its directory mode — no write
+	// permission on `.codegraph`, so the database inside cannot be unlinked — and only a POSIX
+	// mode carries that denial.
+	if (process.platform === "win32") return t.skip("the undeletable-folder fixture is a POSIX directory mode");
+	let unlinkDenied = false;
+	const probe = mkdtempSync(join(tmpdir(), "gentle-codegraph-readiness-delete-probe-"));
+	mkdirSync(join(probe, ".codegraph"));
+	writeFileSync(join(probe, ".codegraph", "codegraph.db"), "index");
+	chmodSync(join(probe, ".codegraph"), 0o500);
+	try {
+		rmSync(join(probe, ".codegraph"), { recursive: true, force: true });
+	} catch {
+		unlinkDenied = true;
+	}
+	try {
+		chmodSync(join(probe, ".codegraph"), 0o755);
+	} catch {
+		/* root removed the probed folder outright */
+	}
+	rmSync(probe, { recursive: true, force: true });
+	if (!unlinkDenied) return t.skip("this process can unlink inside a chmod-500 directory (root or another DAC-bypass context): the failed-delete path cannot be exercised");
+	const cwd = mkdtempSync(join(tmpdir(), "gentle-codegraph-readiness-update-delete-failed-"));
+	t.after(() => {
+		try {
+			chmodSync(join(cwd, ".codegraph"), 0o755);
+		} catch {
+			/* already removed */
+		}
+		rmSync(cwd, { recursive: true, force: true });
+	});
 	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
 	writeFileSync(join(cwd, "package.json"), "{}\n");
-	const locks = dir(t, "update-move-failed-locks");
-	// A nonempty directory already squats the backup path: renameSync refuses to move the old
-	// index over it (ENOTEMPTY), so the forced reindex fails mid-branch AFTER taking the lease.
-	mkdirSync(join(cwd, ".codegraph.pre-update-reindex"), { recursive: true });
-	writeFileSync(join(cwd, ".codegraph.pre-update-reindex", "stale-copy"), "left by hand");
+	chmodSync(join(cwd, ".codegraph"), 0o500);
+	// The delete fails after both leases are taken — a file the process may not unlink inside
+	// the index folder — the way a removal can fail in a live workspace.
+	const locks = dir(t, "update-delete-failed-locks");
 	const runs: string[] = [];
 	const result = await prepareReadiness(fakeInput(cwd, {
 		locksDir: locks,
@@ -4060,22 +4021,23 @@ test("prepareReadiness: a failed move-aside releases the init lease instead of p
 			return true;
 		},
 	}));
-	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the lease the failed move took is released by the pass finally, not parked until its TTL");
-	assert.deepEqual(result, { action: "sync", ok: true, warm: "skipped" }, "the failed move fails open onto the ordinary plan; the pass's own fence stands its refresh down");
-	assert.deepEqual(runs, [], "no command ran: the rename moved nothing and the refresh deferred");
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the old index bytes never moved");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex", "stale-copy")), false, "this pass held the fence, so its own sweep still retired the stale squatter beside the confirmed index");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the lease the failed delete took is released at once, not parked until its TTL");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence goes back with it");
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "the failed delete fails open onto the ordinary plan: the existing index is synced and warmed");
+	assert.deepEqual(runs, ["sync -q"], "the ordinary sync runs");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the old index bytes never moved");
 });
 
-test("prepareReadiness: an unconfirmed replacement-init teardown defers the backup settlement until the writer is proved gone", async (t) => {
-	const cwd = dir(t, "update-restore-unconfirmed");
+test("prepareReadiness: an unconfirmed replacement-init teardown holds the reindex fences until the writer is proved gone", async (t) => {
+	const cwd = dir(t, "update-reindex-unconfirmed");
 	writeDb(cwd);
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
 	writeFileSync(join(cwd, "package.json"), "{}\n");
-	const locks = dir(t, "update-restore-unconfirmed-locks");
+	const locks = dir(t, "update-reindex-unconfirmed-locks");
 	// The replacement init times out with an unconfirmed teardown and a reported writer pid that
-	// stays alive: until its death is proved, restoring the backup would hand a possibly-live
-	// writer the index path back underneath it.
+	// stays alive: until its death is proved, both leases the delete took stay held — the init
+	// lease against another session's init, the sync-lease fence against a refresh — so nothing
+	// starts beside a writer that may still be writing the rebuilt index.
 	const writer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
 	t.after(() => {
 		try {
@@ -4097,21 +4059,17 @@ test("prepareReadiness: an unconfirmed replacement-init teardown defers the back
 		},
 	}));
 	assert.deepEqual(result, { action: "init", ok: false, warm: "skipped" }, "the unconfirmed teardown ends the retry sequence as a failure");
-	assert.equal(existsSync(join(cwd, ".codegraph", "codegraph.db")), false, "no restore landed while the writer may still run: the index path stays empty");
-	assert.ok(existsSync(join(cwd, ".codegraph.pre-update-reindex")), "the backup waits beside the index until recovery proves the writer gone");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false, "the old index was deleted and nothing replaced it: no rollback leaves the workspace without an index");
 	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "held-live", "the init fence holds the project for as long as the writer lives");
 	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "held-live", "the sync-lease fence keeps refreshes out for the same span");
-	// The writer's proved death is the settlement trigger: once ESRCH answers, the deferred
-	// settlement restores the old index and releases both fences.
+	// The writer's proved death is the release trigger: once ESRCH answers, both fences go back.
 	process.kill(writerPid, "SIGKILL");
 	const deadline = Date.now() + 5_000;
-	while (!existsSync(join(cwd, ".codegraph", "codegraph.db")) && Date.now() < deadline) {
+	while ((readLeaseVerdict(lockPathFor(cwd, "init", locks)) !== "free" || readLeaseVerdict(lockPathFor(cwd, "sync", locks)) !== "free") && Date.now() < deadline) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
-	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the deferred settlement restored the old index once the writer was proved gone");
-	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "the restore consumed its backup: no orphaned copy stays behind");
-	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the init fence released with the settlement");
-	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence released with the settlement");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the init fence released once the writer was proved gone");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence released with it");
 });
 
 test("prepareReadiness: an unconfirmed install teardown leaves the update check alone", async (t) => {

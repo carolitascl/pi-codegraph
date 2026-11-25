@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { copyFile, cp, link, readdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, win32 } from "node:path";
@@ -590,7 +590,7 @@ export function sessionSkipsReadiness(env: Record<string, string | undefined>, r
 /** How long the forced reindex waits after signalling the project's daemons for their exit:
  * a daemon obeying SIGTERM slowly still holds the old database open (a Windows file lock)
  * while it lives, so the removal must not start under it; a daemon beyond the bound reports
- * the shutdown unconfirmed and the index keeps its original path. */
+ * the shutdown unconfirmed and the forced rebuild is skipped this pass. */
 const DAEMON_STOP_WAIT_MS = 3_000;
 /** How often the daemon stop wait re-probes a signalled daemon's pid. */
 const DAEMON_STOP_POLL_MS = 50;
@@ -601,8 +601,8 @@ const DAEMON_STOP_POLL_MS = 50;
  * is touched. The wait reports whether every signalled pid was PROVED gone — only ESRCH from
  * the liveness probe is proof, while EPERM (a daemon under another user) and any other
  * failure leave the pid counted alive — and a daemon still unproved at the bound leaves the
- * shutdown unconfirmed, so the caller keeps the index at its original path instead of moving
- * it under a daemon nobody proved gone. */
+ * shutdown unconfirmed, so the caller skips the delete instead of removing the index under
+ * a daemon nobody proved gone. */
 async function stopProjectDaemons(cwd: string, registryDir?: string): Promise<{ confirmed: boolean }> {
 	const pids: number[] = [];
 	try {
@@ -635,10 +635,6 @@ async function stopProjectDaemons(cwd: string, registryDir?: string): Promise<{ 
 	return { confirmed: pids.length === 0 };
 }
 
-/** The backup name the forced reindex renames the old index folder aside to: recoverable
- * until a confirmed replacement database exists, dropped the moment it does. */
-const REINDEX_BACKUP = ".codegraph.pre-update-reindex";
-
 /** The process-lifetime record of forced reindexes that already completed, keyed by canonical
  * project and the update's from/to: the once-per-process update check replays the same result
  * on every later readiness pass, and without this record each pass would delete and rebuild
@@ -652,45 +648,25 @@ function rebuildCompletedFor(cwd: string, from: string, to: string): boolean {
 	return rebuiltProjects.has(rebuildKey(cwd, from, to));
 }
 
-/** Settles the forced reindex's backup the moment the readiness pass ends — while the init
- * lease the move-aside acquired still fences the project. A replacement index is CONFIRMED
- * only by its database file: `init` can create the directory and still die before the
- * database, and only a confirmed replacement retires the backup and records the rebuild
- * complete for the update's transition. A pass that ends with no replacement at all restores
- * the old folder, so the update reindexes another day and a failed rebuild never counts as
- * completed. A partial directory (no database in it) settles nothing: the backup keeps the
- * only proven-good copy beside files a possibly-live writer owns, nothing is removed or
- * restored, and the unmarked transition stays eligible for a later pass — which retires the
- * orphaned backup here once its own confirmed replacement exists and no live sync-lease fence
- * owns the project (a fence held right now belongs to a reindex still in flight: its backup
- * is not this pass's to retire). Best effort: a backup that can neither drop nor restore
- * stays on disk, recoverable by hand. */
-function settleForcedReindex(cwd: string, pending: { backup: string; from: string; to: string } | undefined, update: CodegraphUpdateCheck, sweepOrphans: boolean): void {
-	const indexDir = join(cwd, ".codegraph");
-	const backup = pending?.backup ?? join(cwd, REINDEX_BACKUP);
-	const transition = update.ran && update.from !== undefined && update.to !== undefined && update.from !== update.to
-		? { from: update.from, to: update.to }
-		: undefined;
+/** The forced reindex's removal of the old index folder — outright: nothing is renamed aside
+ * and nothing is restored afterwards. False when the removal failed, so the caller fails open
+ * onto the ordinary plan like the rest of this module. */
+function deleteIndexFolder(cwd: string): boolean {
 	try {
-		if (indexState(cwd) === "present") {
-			// The orphan sweep is fenced: a pass that moved nothing may retire a name-found
-			// backup only when no live fence owns the project — a present index beside another
-			// pass's in-flight reindex is that pass's replacement, not this pass's orphan.
-			const retiredBackup = (pending !== undefined || sweepOrphans) && existsSync(backup);
-			if (retiredBackup) rmSync(backup, { recursive: true, force: true });
-			// The transition is recorded only when this pass moved the index aside (pending) or
-			// retired an orphaned backup beside the confirmed replacement: a present index alone
-			// — the daemon-shutdown skip leaves one behind untouched — never counts an unbuilt
-			// rebuild as complete.
-			if (transition !== undefined && (pending !== undefined || retiredBackup)) {
-				rebuiltProjects.add(rebuildKey(cwd, transition.from, transition.to));
-			}
-		} else if (pending !== undefined && !existsSync(indexDir)) {
-			renameSync(pending.backup, indexDir);
-		}
+		rmSync(join(cwd, ".codegraph"), { recursive: true, force: true });
+		return true;
 	} catch {
-		/* best effort: the backup stays beside the index, recoverable by hand */
+		return false;
 	}
+}
+
+/** Records the forced rebuild complete when the readiness pass ends. A replacement index is
+ * CONFIRMED only by its database file: `init` can create the directory and still die before
+ * the database, and a pass that ends without one counts as no rebuild — the workspace is left
+ * without an index until the next pass, or an on-demand query, initializes it again, because
+ * init is allowed when the database is absent. */
+function recordRebuildCompletion(cwd: string, reindexed: { from: string; to: string }): void {
+	if (indexState(cwd) === "present") rebuiltProjects.add(rebuildKey(cwd, reindexed.from, reindexed.to));
 }
 
 /** Captures the last command outcome a refresh ran, for its failure reports. */
@@ -733,11 +709,6 @@ export interface ReadinessInput {
 	 * win32 shim resolver decide whether the actual replacement init invocation is spawnable.
 	 * The default is the real seam. */
 	spawnSeam?: SpawnCodegraphSeam;
-	/** Runs at the forced reindex's move boundary — immediately before the old index folder is
-	 * renamed aside, with every fence the move needs already held — so a caller can sample the
-	 * fencing at the exact moment the old index leaves its path. Observational only: it can
-	 * neither veto nor delay the move. */
-	onReindexMoveAside?(): void;
 	onStart?(action: IndexAction): void;
 	onIndexed?(result: {
 		action: IndexAction;
@@ -765,7 +736,7 @@ export interface ReadinessResult {
 }
 
 /** The acquired init lease's handle — the shape both the plain init loop and the forced
- * reindex fence speak (acquireInitLock's "acquired" outcome narrowed to its handle). */
+ * reindex's held lease speak (acquireInitLock's "acquired" outcome narrowed to its handle). */
 type InitLeaseHandle = { release(): void; adopt(pid: number, proxy: boolean): void };
 
 /** One in-flight readiness run per project: sessions that start together never run two of these. */
@@ -780,19 +751,19 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 	if (existing) return existing;
 
 	const started = (async (): Promise<ReadinessResult> => {
-		// The forced reindex's renamed-aside old index, set the moment the update branch moves
-		// the folder aside and settled in the finally below — before the fencing lease releases.
-		let pendingReindex: { backup: string; from: string; to: string } | undefined;
-		// The init lease acquired BEFORE the old index moved aside: it spans the whole
-		// move → replacement init → settlement sequence, so no other session can start an init
-		// that a restore or retirement of the backup would land underneath. Undefined when no
-		// forced reindex moved anything — the plain init path acquires and disposes its own lock.
+		// The update's from/to once this pass deleted the old index for a forced rebuild: the
+		// key the pass finally records complete when the replacement database exists.
+		let reindexed: { from: string; to: string } | undefined;
+		// The init lease the forced reindex acquires BEFORE the old index folder is deleted: it
+		// spans the delete → replacement init sequence, so no other session can start an init
+		// beside the rebuild. Set once the delete succeeded and released by the init branch like
+		// the plain init path's own lock; undefined when no forced reindex deleted anything.
 		let reindexLock: InitLeaseHandle | undefined;
-	// The sync-lease fence the forced reindex takes beside the init lease: the init lease
-	// alone does not exclude a daemonless refresh, so the same lease every refresh speaks
-	// fences the move — held from just before the old index moves aside until the backup
-	// settles in the finally below, so no refresh is dispatched underneath the sequence.
-	let reindexFence: { release(): void } | undefined;
+		// The sync-lease fence the forced reindex takes beside the init lease: the init lease
+		// alone does not exclude a daemonless refresh, so the same lease every refresh speaks
+		// fences the delete — held from just before the old index folder is deleted until the
+		// pass finally, so no refresh is dispatched underneath the sequence.
+		let reindexFence: { release(): void } | undefined;
 		let initStop: "teardown-unconfirmed" | undefined;
 		let unconfirmedWriterPid: number | undefined;
 		let unconfirmedWriterProxy = false;
@@ -836,7 +807,6 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			// stay: only an index this session could rebuild (planIndexAction answers "init" for an
 			// absent one) is ever removed, and the project's daemons are stopped first — the old
 			// daemon holds the old database open (a Windows file lock) and serves the old formats.
-			let reindexed: { from: string; to: string } | undefined;
 			try {
 				if (update.ran && update.from !== undefined && update.to !== undefined && update.from !== update.to
 					&& indexState(input.cwd) === "present"
@@ -853,12 +823,10 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 					// the ordinary sync runs instead.
 					if (!rebuildCompletedFor(input.cwd, update.from, update.to)
 						&& !replacementInitRefused(input.cwd, input.spawnSeam ?? realSpawnSeam)) {
-						// The init lease is taken BEFORE the old folder moves aside: without it another
+						// The init lease is taken BEFORE the old folder is deleted: without it another
 						// session sees the emptied path, acquires the lock, and starts its own init —
-						// and this pass's settlement would then restore or retire the backup underneath
-						// that init. One acquisition spans the whole move → replacement init →
-						// settlement sequence (the pass-finally settles the backup and only then
-						// disposes the lease), so the two sessions can never interleave.
+						// beside the rebuild this pass is about to run. One acquisition spans the
+						// delete → replacement init sequence, so the two sessions can never interleave.
 						const lock = await acquireInitLock(input.cwd, {
 							locksDir: input.locksDir,
 							waitMs: input.initLockWaitMs,
@@ -873,12 +841,12 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 							// The init lease does not fence daemonless refreshes — those run under the
 							// separate sync lease, and one dispatched a moment ago may not have created
 							// CodeGraph's writer lock yet, so the rechecks below could pass with a sync
-							// already writing the folder about to move. The reindex takes the SAME lease
-							// as its fence before anything moves: an unacquirable one means a refresh
-							// owns the project right now (or the token is unreadable and nobody can say
-							// whose it is), and the rebuild waits for a later pass. Held until the
-							// backup settles in the pass finally, the fence also keeps a fresh refresh
-							// from being dispatched underneath the restore.
+							// already writing the folder about to be deleted. The reindex takes the SAME
+							// lease as its fence before anything is deleted: an unacquirable one means a
+							// refresh owns the project right now (or the token is unreadable and nobody
+							// can say whose it is), and the rebuild waits for a later pass. Held until the
+							// pass finally, the fence keeps a fresh refresh from being dispatched
+							// underneath the delete and the replacement init.
 							const fence = tryAcquireSyncLease(input.cwd, input.locksDir, INIT_LOCK_SEQUENCE_TTL_MS);
 							if (fence === undefined) {
 								// A daemonless refresh (or an unreadable sync lease) owns the project:
@@ -892,28 +860,22 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 								// session waited for the lock.
 								if (stopped.confirmed
 									&& indexState(input.cwd) === "present"
-									&& planIndexAction(input.cwd, "absent", input.isProjectRoot) === "init") {
-										// The lease is adopted before the rename: a rename that throws (a nonempty
-										// directory squats the backup path) still reaches the pass finally, which
-										// releases the handle instead of parking it held until its TTL.
-										reindexLock = lock;
-										// The old folder is renamed aside, not deleted: it stays recoverable until
-										// the replacement index exists, and settleForcedReindex restores it when
-										// the pass ends without one.
-										const backup = join(input.cwd, REINDEX_BACKUP);
-										try { input.onReindexMoveAside?.(); } catch { /* never worth stopping the reindex */ }
-										renameSync(join(input.cwd, ".codegraph"), backup);
-										pendingReindex = { backup, from: update.from, to: update.to };
-										reindexed = { from: update.from, to: update.to };
-									} else {
-										// A daemon nobody could prove gone still holds the old database open (a
-										// Windows file lock) and serves the old formats: the forced rebuild is
-										// skipped this pass, the index keeps its original path, and a later pass
-										// retries once shutdown is provable.
-										reindexFence.release();
-										reindexFence = undefined;
-										lock.release();
-									}
+									&& planIndexAction(input.cwd, "absent", input.isProjectRoot) === "init"
+									&& deleteIndexFolder(input.cwd)) {
+									// Both leases now span the replacement init: the init branch releases the init
+									// lease like the plain init path's own lock, the pass finally releases the fence.
+									reindexLock = lock;
+									reindexed = { from: update.from, to: update.to };
+								} else {
+									// A daemon nobody could prove gone still holds the old database open (a
+									// Windows file lock) and serves the old formats, or the delete itself failed:
+									// the forced rebuild is skipped this pass, the index keeps its plan, and a
+									// later pass retries. A failed delete fails open like the rest of this module:
+									// both leases go back at once, so the ordinary sync runs on the existing index.
+									reindexFence.release();
+									reindexFence = undefined;
+									lock.release();
+								}
 								}
 							}
 					}
@@ -1039,13 +1001,10 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 						} finally {
 							// An unconfirmed teardown keeps the lease held — its writer may still be running —
 							// and the recovery releases it only once that writer is verified gone; every
-							// other ending releases immediately. The reindex's own lease is the exception:
-							// its disposition waits for the pass-end settlement of the backup it fences
-							// (the body-wide finally below), so the settle-then-release order holds.
-							if (reindexLock === undefined) {
-								if (initStop === "teardown-unconfirmed") holdLeaseUntilWriterGone(held, unconfirmedWriterPid, INIT_LOCK_SEQUENCE_TTL_MS, unconfirmedWriterProxy);
-								else held.release();
-							}
+							// other ending releases immediately. The forced reindex's lease gets the same
+							// disposition: of its two leases only the sync-lease fence outlives the init branch.
+							if (initStop === "teardown-unconfirmed") holdLeaseUntilWriterGone(held, unconfirmedWriterPid, INIT_LOCK_SEQUENCE_TTL_MS, unconfirmedWriterProxy);
+							else held.release();
 						}
 					}
 				}
@@ -1068,40 +1027,23 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			// surfaces it instead of silently reporting that nothing happened.
 			return { action: "none", ok: false, warm: "skipped", error: firstLineOf(error, 200) };
 		} finally {
-			// Every exit of the pass funnels here: the forced reindex's backup is dropped behind a
-			// CONFIRMED replacement index or restored when the pass ends without one, whichever way
-			// the flow returned (or threw — the catch above turns that into a result first, this
-			// settle still runs) — and only once the backup is settled are the reindex's fences
-			// disposed: the init lease released (or held onto an unconfirmed writer until its
-			// recovery or the TTL ends the fence) and the sync-lease fence dropped after it. A
-			// session acquiring either lease next can never watch the backup land underneath it.
-			// The one deferral: a replacement init whose teardown nobody confirmed may still have a
-			// running writer — settling then, restoring the old index above all, would hand that
-			// writer the path it may still write. A probeable writer defers the whole settlement
-			// to its proved death; an unprobeable one (no pid, or a cmd.exe proxy) can never be
-			// proved stopped, so the backup stays beside the index recoverable by hand, both
-			// fences age out at their TTLs, and a later pass rebuilds and sweeps the orphan.
-			const heldReindex = reindexLock;
+			// Every exit of the pass funnels here. A rebuild this pass started counts as completed
+			// exactly when the replacement database file exists when the pass ends — the once-per-
+			// process record that keeps a later pass from deleting and rebuilding the same fresh
+			// index again — and a pass that produced none leaves the workspace without an index: no
+			// rollback, the next pass or an on-demand query initializes it again.
+			if (reindexed !== undefined) recordRebuildCompletion(input.cwd, reindexed);
+			// The sync-lease fence is the last lease to go, after the init branch released the init
+			// lease (or held it onto an unconfirmed writer), so no refresh is dispatched underneath
+			// the delete and the replacement init. A replacement init whose teardown nobody
+			// confirmed may still have a running writer: the fence then stays until that writer is
+			// proved gone — a probeable pid defers to its ESRCH, an unprobeable one (no pid, or a
+			// cmd.exe proxy) can never be proved stopped, so the fence ages out at its TTL.
 			const heldFence = reindexFence;
-			const settleReindex = (): void => {
-				// The orphan sweep gate: a backup found by name (this pass moved nothing) is
-				// retirable only when no LIVE fence owns the project — a live fence this pass does
-				// not hold belongs to another pass's in-flight reindex, whose backup this pass
-				// must leave untouched. This pass's own fence excludes every other owner already.
-				settleForcedReindex(input.cwd, pendingReindex, update, pendingReindex !== undefined || heldFence !== undefined || !syncLeaseHeldLive(input.cwd, input.locksDir));
-				heldReindex?.release();
-				heldFence?.release();
-			};
-			if (initStop === "teardown-unconfirmed" && heldReindex !== undefined && unconfirmedWriterPid !== undefined && !unconfirmedWriterProxy) {
-				// The settlement rides the recovery: only the writer's ESRCH both settles the
-				// backup and releases the fences, never a timeout of the waiting itself.
-				holdLeaseUntilWriterGone({ release: settleReindex }, unconfirmedWriterPid, INIT_LOCK_SEQUENCE_TTL_MS, false);
-			} else if (initStop === "teardown-unconfirmed" && heldReindex !== undefined) {
-				// Nothing can prove this writer stopped, so nothing settles in this pass — the
-				// call is the fence's own TTL-bound no-op for an unprobeable pid.
-				holdLeaseUntilWriterGone(heldReindex, unconfirmedWriterPid, INIT_LOCK_SEQUENCE_TTL_MS, unconfirmedWriterProxy);
+			if (initStop === "teardown-unconfirmed" && heldFence !== undefined) {
+				holdLeaseUntilWriterGone(heldFence, unconfirmedWriterPid, INIT_LOCK_SEQUENCE_TTL_MS, unconfirmedWriterProxy);
 			} else {
-				settleReindex();
+				heldFence?.release();
 			}
 		}
 	})();
