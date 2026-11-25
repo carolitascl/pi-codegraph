@@ -9,9 +9,9 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clearCodegraphResolveCache, resolveCodegraphShimState } from "../src/lib/codegraph-cli-resolve.ts";
 import { MAX_REPLY_CHARS, resetDaemonRegistryMemo, type DaemonCallResult } from "../src/lib/codegraph-daemon.ts";
-import { leaseHostIdentity, leaseMachineIdentity, lockPathFor, type InitLockOutcome } from "../src/lib/codegraph-lease.ts";
+import { acquireInitLock, leaseHostIdentity, leaseMachineIdentity, lockPathFor } from "../src/lib/codegraph-lease.ts";
 import type { EnsureExposureIo } from "../src/lib/codegraph-mcp-exposure.ts";
-import { SYNC_RETRY_DELAY_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, type IndexState } from "../src/lib/codegraph-readiness.ts";
+import { INIT_RETRY_COUNT, SYNC_RETRY_DELAY_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
 import codeGraphTools, {
 	armCodegraphEntryResolverForTest,
 	armCodegraphExecForTest,
@@ -34,6 +34,7 @@ import codeGraphTools, {
 	SYNC_FRESH_WINDOW_MS,
 	DAEMON_SKIP_MS,
 	type CodeGraphRunner,
+	type CodeGraphToolParameters,
 	type DaemonExplore,
 } from "../src/extensions/codegraph-tools.ts";
 
@@ -58,8 +59,69 @@ const noRewarm = (): void => {};
 /** A syncRun that starts nothing real; tests count its calls when they care. */
 const syncNothing = async (): Promise<boolean> => true;
 
-/** An init lock that is always acquired: init tests never touch the real cross-session lease. */
-const lockAcquired = async (): Promise<InitLockOutcome> => ({ outcome: "acquired", release: () => {}, adopt: () => {} });
+/** The search every CLI-fallback fixture runs. */
+const symbolQuery = { operation: "query", query: "symbol" } as const;
+
+/** The arguments a symbol query hands the CLI runner: what a spawn cascade under test carries. */
+function queryArguments(cwd: string): string[] {
+	return ["query", "--path", cwd, "--limit", "10", "--", "symbol"];
+}
+
+/** The options that drive a search to its CLI fallback, so a test of the default runner observes
+ * it the way a query reaches it when no daemon can serve it. */
+const cliFallbackSearch: NonNullable<Parameters<typeof createCodeGraphTool>[1]> = {
+	daemonExplore: async () => ({ status: "unavailable" }),
+	warm: async () => true,
+	rewarm: noRewarm,
+	syncRun: syncNothing,
+	awaitedRetryWarm: false,
+};
+
+/** A fresh Git workspace the runtime initializes on demand: a project marker sits next to the Git
+ * root, committed, so a status below reflects only what the test itself changes. */
+function markedWorkspace(t: test.TestContext): string {
+	const cwd = workspace(t);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	execFileSync("git", ["add", "package.json"], { cwd, stdio: "ignore" });
+	execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "marker"], { cwd, stdio: "ignore" });
+	return cwd;
+}
+
+/** Points HOME at a fresh temp directory for the test's lifetime, so the real init lease an
+ * on-demand index bring-up takes lives and dies in the test's own scratch. */
+function withTempHome(t: test.TestContext): void {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-home-")));
+	const previousHome = process.env.HOME;
+	const previousProfile = process.env.USERPROFILE;
+	process.env.HOME = home;
+	process.env.USERPROFILE = home;
+	t.after(() => {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
+		if (previousProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = previousProfile;
+		rmSync(home, { recursive: true, force: true });
+	});
+}
+
+/** Arms the install and update checks an on-demand index bring-up consults with counting no-ops —
+ * no fixture installs codegraph or probes the registry — and reports how often each was asked. */
+function armNoInstallChecks(t: test.TestContext): { installs: () => number; updates: () => number } {
+	let installs = 0;
+	let updates = 0;
+	const restore = armReadinessChecksForTest({
+		installCheck: async () => {
+			installs += 1;
+			return { installed: true };
+		},
+		updateCheck: async () => {
+			updates += 1;
+			return { ran: false };
+		},
+	});
+	t.after(restore);
+	return { installs: () => installs, updates: () => updates };
+}
 
 /**
  * The test runner may itself be flagged as a subagent child (GENTLE_PI_AGENTS_CHILD=1), which
@@ -138,7 +200,7 @@ function fakeDaemonServer(initializeDelayMs = 0, handshake: DaemonServerHandshak
 	});
 }
 
-test("CodeGraph tool rejects non-project, nested-project, HOME, and temporary workspaces before init", async (t) => {
+test("CodeGraph tool rejects non-project, nested-project, HOME, and temporary workspaces before searching", async (t) => {
 	const nonProject = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-non-project-")));
 	t.after(() => rmSync(nonProject, { recursive: true, force: true }));
 	const root = workspace(t);
@@ -151,7 +213,7 @@ test("CodeGraph tool rejects non-project, nested-project, HOME, and temporary wo
 	});
 	for (const cwd of [nonProject, nested, homedir(), tmpdir()]) {
 		await assert.rejects(
-			() => tool.execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext),
+			() => tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, { cwd } as ExtensionContext),
 			/real Git project root equal to the current workspace/i,
 		);
 	}
@@ -194,6 +256,7 @@ test("readiness treats a workspace symlinked to a valid Git root as that project
 
 
 test("CodeGraph tool accepts the Git root reached through a different spelling of the same directory (#2558)", async (t) => {
+	withoutChildEnv(t);
 	// A mapped drive is one such spelling; on a case-insensitive filesystem a different letter case is another.
 	const root = workspace(t);
 	const respelled = [...root].map((char) => (char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase())).join("");
@@ -230,7 +293,7 @@ test("CodeGraph workspace rejection names the compared paths and Git's own error
 	});
 	const rejection = async (cwd: string): Promise<string> => {
 		try {
-			await tool.execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
+			await tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, { cwd } as ExtensionContext);
 		} catch (error) {
 			return (error as Error).message;
 		}
@@ -252,77 +315,61 @@ test("CodeGraph workspace rejection names the compared paths and Git's own error
 	assert.equal(calls, 0);
 });
 
-test("CodeGraph init is never bounded by the query timeout; only the user's signal bounds it (#1901)", async (t) => {
+test("an on-demand index bring-up is never bounded by the query timeout; only the caller's signal ends the wait (#1901)", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
-	// Behaves like execFile: settles only when its signal aborts, then rejects with AbortError.
-	const hanging: CodeGraphRunner = (_args, options) => new Promise((_resolve, reject) => {
-		options.signal?.addEventListener("abort", () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" })), { once: true });
-	});
-
-	// A user cancellation is a failure, not a timeout.
-	const user = new AbortController();
-	setTimeout(() => user.abort(), 5);
-	const cancelled = await createCodeGraphTool(hanging, { queryTimeoutMs: 60_000, initLock: lockAcquired }).execute("test", { operation: "init" }, user.signal, undefined, ctx);
-	assert.doesNotMatch(cancelled.content[0].text, /timed out/);
-	assert.match(cancelled.content[0].text, /CodeGraph failed to run/);
-
-	// init is the legitimately slow first index: only the user's own signal bounds it.
-	let initSignal: AbortSignal | undefined = new AbortController().signal;
-	const slowInit = createCodeGraphTool(async (_args, options) => {
-		initSignal = options.signal;
+	withTempHome(t);
+	armNoInstallChecks(t);
+	// The on-demand init is the legitimately slow first index: a run slower than the whole query
+	// budget still completes, and only then does the search answer.
+	let initBudgetMs: number | undefined;
+	const slowIndex: CodegraphRun = async (args, cwd, timeoutMs) => {
+		if (args[0] !== "init") return true;
+		initBudgetMs = timeoutMs;
 		await new Promise((resolve) => setTimeout(resolve, 60));
-		return { stdout: "indexed", stderr: "" };
-	}, { queryTimeoutMs: 20, initLock: lockAcquired });
-	const init = await slowInit.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.deepEqual(init.content, [{ type: "text", text: "indexed" }]);
-	assert.equal(initSignal, undefined);
-});
-test("an aborted init settles only after its writer process is confirmed gone", async (t) => {
-	withoutChildEnv(t);
-	if (process.platform === "win32") {
-		t.skip("the fake CLI is a POSIX shell script");
-		return;
-	}
-	// A fake CLI that survives SIGTERM for a visible moment: the abort's early rejection
-	// (the execFile callback can fire while the child still runs) must not settle the init
-	// call — whatever holds the writer's lease would release it beside a live writer.
-	const bin = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-writer-bin-")));
-	const log = join(bin, "writer.log");
-	writeFileSync(join(bin, "codegraph"), [
-		"#!/bin/sh",
-		`echo started >> "${log}"`,
-		`trap 'sleep 0.3; echo gone >> "${log}"; exit 143' TERM`,
-		"while :; do sleep 0.05; done",
-		"",
-	].join("\n"));
-	chmodSync(join(bin, "codegraph"), 0o755);
-	t.after(() => rmSync(bin, { recursive: true, force: true }));
-	const previousPath = process.env.PATH;
-	process.env.PATH = `${bin}:${previousPath ?? ""}`;
-	t.after(() => {
-		if (previousPath === undefined) delete process.env.PATH;
-		else process.env.PATH = previousPath;
-	});
+		await writeIndex([...args], { cwd, maxBuffer: 1 });
+		return true;
+	};
+	const slow = createCodeGraphTool(undefined, { ...cliFallbackSearch, daemonExplore: daemonOk, syncRun: slowIndex, queryTimeoutMs: 20 });
+	const answered = await slow.execute("test", symbolQuery, undefined, undefined, { cwd: markedWorkspace(t) } as ExtensionContext);
+	assert.deepEqual(answered.content, [{ type: "text", text: "daemon answer" }], "the search waits the init out instead of timing out");
+	assert.ok(initBudgetMs !== undefined && initBudgetMs > 20, `the init carries its own budget (${initBudgetMs}), never the query timeout`);
+	assert.equal((answered.details as { indexCreated?: true }).indexCreated, true);
 
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
+	// A user cancellation is a failure, not a timeout: the caller's signal ends the wait while the
+	// init run itself is left to settle on its own.
+	let release: (() => void) | undefined;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	t.after(() => release?.());
+	let daemonCalls = 0;
+	const hangingIndex: CodegraphRun = async (args) => {
+		if (args[0] === "init") await gate;
+		return true;
+	};
 	const user = new AbortController();
-	const init = createCodeGraphTool(undefined, { initLock: lockAcquired }).execute("test", { operation: "init" }, user.signal, undefined, ctx);
-	// The writer is provably up before the abort lands.
-	for (let spin = 0; spin < 200 && !existsSync(log); spin += 1) await settled();
+	const cancelled = createCodeGraphTool(undefined, {
+		...cliFallbackSearch,
+		queryTimeoutMs: 60_000,
+		daemonExplore: async () => {
+			daemonCalls += 1;
+			return { status: "ok", text: "daemon answer" };
+		},
+		syncRun: hangingIndex,
+	}).execute("test", symbolQuery, user.signal, undefined, { cwd: markedWorkspace(t) } as ExtensionContext);
 	user.abort();
-	const result = await init;
+	const result = await cancelled;
+	assert.doesNotMatch(result.content[0].text, /timed out/);
 	assert.match(result.content[0].text, /CodeGraph failed to run/);
-	assert.equal(
-		readFileSync(log, "utf8").trim().split("\n").pop(),
-		"gone",
-		"the writer's confirmed exit preceded the init call's settlement",
-	);
+	assert.equal(daemonCalls, 0, "a cancelled wait never starts the search");
+	// The abandoned run is released and the pass it held is allowed to end here, inside the
+	// test, so its lease goes back before the fixture's scratch home does.
+	release?.();
+	for (let settle = 0; settle < 5; settle += 1) await settled();
 });
 
 test("a hung CLI query fallback is bounded by the query timeout, not the user's patience (#1901)", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const ctx = { cwd } as ExtensionContext;
 	// Behaves like execFile: settles only when its signal aborts, then rejects with AbortError —
@@ -363,6 +410,7 @@ test("a hung CLI query fallback is bounded by the query timeout, not the user's 
 });
 
 test("a caller-aborted search stops paying for daemon attempts instead of running out the budget", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const ctx = { cwd } as ExtensionContext;
 	let attempts = 0;
@@ -390,6 +438,7 @@ test("a caller-aborted search stops paying for daemon attempts instead of runnin
 });
 
 test("a daemon attempt the caller aborts mid-flight is discarded without paying for the CLI fallback", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const ctx = { cwd } as ExtensionContext;
 	let attempts = 0;
@@ -549,7 +598,7 @@ test("an already-aborted caller returns the abort failure before the re-warm, ba
 });
 
 
-test("CodeGraph tool runs only fixed cwd-scoped init, query, and explore commands", async (t) => {
+test("CodeGraph tool has no init operation: query and explore run fixed cwd-scoped commands, and a call that still asks for init runs nothing", async (t) => {
 	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const runnerCalls: Array<{ args: readonly string[]; cwd: string }> = [];
@@ -557,7 +606,7 @@ test("CodeGraph tool runs only fixed cwd-scoped init, query, and explore command
 	const tool = createCodeGraphTool(
 		async (args, options) => {
 			runnerCalls.push({ args, cwd: options.cwd });
-			return { stdout: "indexed", stderr: "" };
+			return { stdout: "unexpected", stderr: "" };
 		},
 		{
 			daemonExplore: async (_cwd, parameters) => {
@@ -566,23 +615,33 @@ test("CodeGraph tool runs only fixed cwd-scoped init, query, and explore command
 			},
 			rewarm: noRewarm,
 			syncRun: syncNothing,
-			initLock: lockAcquired,
 		},
 	);
 	const ctx = { cwd } as ExtensionContext;
 
+	// A caller that ignores the schema and asks for the retired operation gets the tool's
+	// ordinary error result: the explanation replaces whatever init used to run.
+	const retired = await tool.execute("test", { operation: "init" } as unknown as CodeGraphToolParameters, undefined, undefined, ctx);
+	assert.deepEqual(retired.content, [{
+		type: "text",
+		text: "CodeGraph has no init operation: the tool creates the index itself before a query or an explore when the workspace has none.",
+	}]);
+	assert.deepEqual(retired.details, {
+		status: "failed",
+		operation: "init",
+		cwd,
+		fallback: "Use read, grep, and find for this exploration.",
+	});
+
 	for (const parameters of [
-		{ operation: "init" },
 		{ operation: "query", query: "buildGentlePrompt", limit: 4 },
 		{ operation: "explore", query: "review gate", limit: 3 },
 	] as const) {
 		const result = await tool.execute("test", parameters, undefined, undefined, ctx);
-		assert.deepEqual(result.content, [{ type: "text", text: parameters.operation === "init" ? "indexed" : "daemon answer" }]);
+		assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }]);
 	}
 
-	assert.deepEqual(runnerCalls, [
-		{ args: ["init", cwd], cwd },
-	], "only init runs the CLI");
+	assert.deepEqual(runnerCalls, [], "nothing asks the CLI runner: init is no longer an operation and the daemon serves both searches");
 	assert.deepEqual(daemonCalls, ["query", "explore"], "query and explore go through the daemon");
 });
 
@@ -604,7 +663,7 @@ test("CodeGraph tool rejects pre-existing .codegraph symlinks and non-directorie
 		});
 
 		await assert.rejects(
-			() => tool.execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext),
+			() => tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, { cwd } as ExtensionContext),
 			/must be a real directory/i,
 		);
 		assert.equal(calls, 0, `${kind} index must not execute CodeGraph`);
@@ -612,6 +671,7 @@ test("CodeGraph tool rejects pre-existing .codegraph symlinks and non-directorie
 });
 
 test("CodeGraph tool accepts hyphen-leading queries after the option terminator", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const seen: Array<{ operation: string; query?: string }> = [];
 	const tool = createCodeGraphTool(
@@ -789,27 +849,48 @@ test("a cached validation dies with a non-regular .git marker instead of reading
 	assert.equal(isWorkspaceProjectRoot(cwd), false, "a non-regular marker is not a repository marker, whatever it would say");
 });
 
-test("CodeGraph init reports the missing binary distinctly", async (t) => {
+test("a search in a workspace without an index reports a failed index creation with the failure's first line, and never pretends to have searched", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const unavailable = Object.assign(new Error("spawn codegraph ENOENT"), { code: "ENOENT" });
-	const tool = createCodeGraphTool(async () => {
-		throw unavailable;
-	}, { initLock: lockAcquired });
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
 	const ctx = { cwd } as ExtensionContext;
+	// The runtime's init run fails every time, as it does when the codegraph binary cannot run:
+	// the pass retries silently inside its lease and then reports the exhausted failure.
+	const initRuns: string[][] = [];
+	let daemonCalls = 0;
+	let cliCalls = 0;
+	const tool = createCodeGraphTool(async () => {
+		cliCalls += 1;
+		return { stdout: "unexpected answer", stderr: "" };
+	}, {
+		...cliFallbackSearch,
+		daemonExplore: async () => {
+			daemonCalls += 1;
+			return { status: "ok", text: "unexpected answer" };
+		},
+		syncRun: async (args) => {
+			initRuns.push([...args]);
+			return false;
+		},
+	});
 
-	const result = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
+	const result = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
 
 	assert.deepEqual(result.content, [{
 		type: "text",
-		text: "CodeGraph is unavailable because the codegraph binary was not found. Use read, grep, and find for this exploration.",
+		text: `CodeGraph could not create the index before searching: codegraph init failed in ${cwd} after ${INIT_RETRY_COUNT} retries; run "codegraph init" manually`,
 	}]);
 	assert.deepEqual(result.details, {
-		status: "unavailable",
-		operation: "init",
+		status: "failed",
+		operation: "query",
 		cwd,
 		fallback: "Use read, grep, and find for this exploration.",
 	});
+	assert.deepEqual(initRuns, Array.from({ length: INIT_RETRY_COUNT + 1 }, () => ["init", "-y"]), "one initial run plus the silent retries, each the runtime's own init invocation");
+	assert.equal(daemonCalls, 0, "no daemon is asked once the bring-up failed");
+	assert.equal(cliCalls, 0, "no CLI search runs");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false, "the failed creation leaves no index behind");
 });
 
 test("CodeGraph tool configures a process buffer above the returned-output truncation threshold", async (t) => {
@@ -819,14 +900,14 @@ test("CodeGraph tool configures a process buffer above the returned-output trunc
 	const tool = createCodeGraphTool(async (_args, options) => {
 		maxBuffer = options.maxBuffer;
 		return { stdout: "x".repeat(100_001), stderr: "" };
-	}, { initLock: lockAcquired });
+	}, cliFallbackSearch);
 	const ctx = { cwd } as ExtensionContext;
 
-	const result = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
+	const result = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
 
 	assert.ok(maxBuffer > 100_000);
 	assert.ok(maxBuffer >= MAX_REPLY_CHARS, "the CLI process buffer accepts what the daemon path accepts");
-	assert.match(result.content[0]?.text ?? "", /\[CodeGraph output truncated\]$/);
+	assert.ok((result.content[0]?.text ?? "").endsWith("[CodeGraph output truncated]"));
 });
 
 test("the CLI process buffer is a byte budget covering the character cap at maximum UTF-8 width", async (t) => {
@@ -836,10 +917,10 @@ test("the CLI process buffer is a byte budget covering the character cap at maxi
 	const tool = createCodeGraphTool(async (_args, options) => {
 		maxBuffer = options.maxBuffer;
 		return { stdout: "x", stderr: "" };
-	}, { initLock: lockAcquired });
+	}, cliFallbackSearch);
 	const ctx = { cwd } as ExtensionContext;
 
-	await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
+	await tool.execute("test", symbolQuery, undefined, undefined, ctx);
 
 	// maxBuffer counts UTF-8 bytes while MAX_REPLY_CHARS counts UTF-16 code units, and the widest
 	// UTF-8 encoding of a code unit is 3 bytes (a surrogate pair's 4-byte sequence spans two
@@ -881,6 +962,7 @@ test("module evaluation survives an unresolvable HOME and TMP: registration neve
 });
 
 test("the lazy re-warm is an injected seam: query seams never reach the real daemon spawn", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const rewarmCalls: string[] = [];
 	const tool = createCodeGraphTool(async () => ({ stdout: "cli", stderr: "" }), {
@@ -980,7 +1062,7 @@ test("the default query path speaks codegraph_search over the socket: the name t
 });
 
 test("CodeGraph tool registration exposes a single constrained custom tool", () => {
-	const tools: Array<{ name: string; renderShell?: string; parameters: Record<string, unknown> }> = [];
+	const tools: Array<{ name: string; renderShell?: string; description?: string; promptSnippet?: string; promptGuidelines?: string[]; parameters: Record<string, unknown> }> = [];
 	const pi = {
 		registerTool(tool: { name: string; parameters: Record<string, unknown> }) {
 			tools.push(tool);
@@ -997,11 +1079,24 @@ test("CodeGraph tool registration exposes a single constrained custom tool", () 
 		additionalProperties: false,
 		required: ["operation"],
 		properties: {
-			operation: { type: "string", enum: ["init", "query", "explore"] },
+			operation: { type: "string", enum: ["query", "explore"] },
 			query: { type: "string", minLength: 1, maxLength: 2_000 },
 			limit: { type: "integer", minimum: 1, maximum: 20 },
 		},
 	});
+	// The tool's own prompt states the contract its code enforces: two operations, and the
+	// index brought up by the tool itself — never an init the model is asked to run.
+	assert.doesNotMatch(tools[0]?.description ?? "", /init/i);
+	assert.doesNotMatch(tools[0]?.promptSnippet ?? "", /init/i);
+	const guidelines = tools[0]?.promptGuidelines ?? [];
+	assert.ok(guidelines.length > 0);
+	for (const guideline of guidelines) {
+		assert.match(guideline, /codegraph/, "every guideline names the tool it refers to");
+		assert.doesNotMatch(guideline, /this tool/i, 'no guideline says "this tool"');
+	}
+	assert.ok(guidelines.some((guideline) => /operation query for symbol search and operation explore for source plus call paths/.test(guideline)), "query is for symbols, explore for source plus call paths");
+	assert.ok(guidelines.some((guideline) => /creates the index itself/.test(guideline)), "the tool creates the index itself when the workspace has none");
+	assert.ok(guidelines.some((guideline) => /never run codegraph init or codegraph index from bash while an index exists/i.test(guideline)), "no bash re-index while an index exists");
 });
 
 test("every search awaits its own refresh; only the search-window caches reset per prompt", async (t) => {
@@ -2293,9 +2388,9 @@ test("Windows launcher passes command metacharacters as one literal argv value",
 	const restoreResolver = armCodegraphEntryResolverForTest(() => ({ status: "entry", entry: { node: process.execPath, script: entryScript } }));
 	t.after(restoreResolver);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 		"test",
-		{ operation: "init" },
+		{ operation: "query", query: "symbol" },
 		undefined,
 		undefined,
 		{ cwd } as ExtensionContext,
@@ -2303,7 +2398,7 @@ test("Windows launcher passes command metacharacters as one literal argv value",
 
 	assert.deepEqual(result.content, [{
 		type: "text",
-		text: JSON.stringify(["init", cwd]),
+		text: JSON.stringify(queryArguments(cwd)),
 	}]);
 	assert.equal(existsSync(join(cwd, "shell-injection.txt")), false);
 });
@@ -2369,15 +2464,15 @@ test("win32: the ENOENT fallback spawns the resolver's entry directly, ahead of 
 	const restore = armCodegraphEntryResolverForTest(() => ({ status: "entry", entry: { node: process.execPath, script: entryScript } }));
 	t.after(restore);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 		"test",
-		{ operation: "init" },
+		{ operation: "query", query: "symbol" },
 		undefined,
 		undefined,
 		{ cwd } as ExtensionContext,
 	);
 
-	assert.equal(result.content[0].text, "direct:" + JSON.stringify(["init", cwd]), "the resolved entry answers, not the package-scan target");
+	assert.equal(result.content[0].text, "direct:" + JSON.stringify(queryArguments(cwd)), "the resolved entry answers, not the package-scan target");
 });
 
 test("win32: repeated ENOENT fallbacks consult the resolver, never a fresh PATH scan", async (t) => {
@@ -2399,10 +2494,10 @@ test("win32: repeated ENOENT fallbacks consult the resolver, never a fresh PATH 
 	});
 	t.after(restore);
 
-	const tool = createCodeGraphTool(undefined, { initLock: lockAcquired });
+	const tool = createCodeGraphTool(undefined, cliFallbackSearch);
 	const ctx = { cwd } as ExtensionContext;
 	for (let run = 1; run <= 3; run += 1) {
-		const result = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
+		const result = await tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, ctx);
 		assert.equal(result.content[0].text, "stable answer", `fallback ${run} is answered by the resolver entry`);
 	}
 	assert.equal(consultations, 3, "every failure consults the resolver; the once-per-process scan lives inside its cache");
@@ -2436,9 +2531,9 @@ test("win32: a rejected first shim never falls through to the package scan", asy
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 	"test",
-	{ operation: "init" },
+	{ operation: "query", query: "symbol" },
 	undefined,
 	undefined,
 	{ cwd } as ExtensionContext,
@@ -2478,9 +2573,9 @@ test("win32: the first matching executable on PATH wins — a native codegraph.e
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 		"test",
-		{ operation: "init" },
+		{ operation: "query", query: "symbol" },
 		undefined,
 		undefined,
 		{ cwd } as ExtensionContext,
@@ -2514,9 +2609,9 @@ test("win32: a valid npm shim in an earlier directory still outranks a later nat
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 		"test",
-		{ operation: "init" },
+		{ operation: "query", query: "symbol" },
 		undefined,
 		undefined,
 		{ cwd } as ExtensionContext,
@@ -2560,9 +2655,9 @@ test("win32: a genuine miss keeps the cascade: no shim, no scan anchor, unavaila
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 	"test",
-	{ operation: "init" },
+	{ operation: "query", query: "symbol" },
 	undefined,
 	undefined,
 	{ cwd } as ExtensionContext,
@@ -2593,9 +2688,9 @@ test("POSIX: a bare-codegraph ENOENT stays unavailable — no resolver consultat
 	});
 	t.after(restore);
 
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute(
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
 		"test",
-		{ operation: "init" },
+		{ operation: "query", query: "symbol" },
 		undefined,
 		undefined,
 		{ cwd } as ExtensionContext,
@@ -2628,7 +2723,7 @@ test("win32: a genuine non-ENOENT failure from the resolver entry surfaces as fa
 		throw Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute("test", { operation: "query", query: "symbol" }, undefined, undefined, { cwd } as ExtensionContext);
 	assert.match(result.content[0].text, /CodeGraph failed to run/);
 	assert.equal((result.details as { status?: string }).status, "failed");
 	assert.equal(scanRan, false, "a genuine failure never falls through to the scan");
@@ -2648,7 +2743,7 @@ test("win32: a total miss reports unavailable from the fabricated not-found", as
 		throw Object.assign(new Error("spawn codegraph ENOENT"), { code: "ENOENT" });
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
-	const result = await createCodeGraphTool(undefined, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute("test", { operation: "query", query: "symbol" }, undefined, undefined, { cwd } as ExtensionContext);
 	assert.match(result.content[0].text, /CodeGraph is unavailable/);
 	assert.equal((result.details as { status?: string }).status, "unavailable");
 });
@@ -2660,6 +2755,13 @@ const writeIndex: CodeGraphRunner = async (_args, options) => {
 	writeFileSync(join(options.cwd, ".codegraph", ".gitignore"), "*\n!.gitignore\n");
 	writeFileSync(join(options.cwd, ".codegraph", "codegraph.db"), "index");
 	return { stdout: "indexed", stderr: "" };
+};
+
+/** A syncRun that serves an on-demand index bring-up the way the real runner serves `init -y`:
+ * it writes the index, so the pass confirms the database and the search proceeds on it. */
+const indexingSyncRun: CodegraphRun = async (args, cwd) => {
+	if (args[0] === "init") await writeIndex([...args], { cwd, maxBuffer: 1 });
+	return true;
 };
 
 function gitOutput(cwd: string, ...args: string[]): string {
@@ -2674,25 +2776,27 @@ function excludeLines(cwd: string): string[] {
 	return readFileSync(excludeFile(cwd), "utf8").split("\n").filter((line) => line.trim() === ".codegraph/");
 }
 
-test("CodeGraph init keeps the whole .codegraph index out of git through the local exclude file, idempotently", async (t) => {
+test("a search that creates the index on demand keeps the whole .codegraph index out of git through the local exclude file, idempotently", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
 	writeFileSync(join(cwd, "tracked.txt"), "tracked\n");
 	execFileSync("git", ["add", "tracked.txt"], { cwd });
-	const tool = createCodeGraphTool(writeIndex, { initLock: lockAcquired, daemonExplore: daemonOk, rewarm: noRewarm, syncRun: syncNothing });
+	const tool = createCodeGraphTool(writeIndex, { daemonExplore: daemonOk, rewarm: noRewarm, syncRun: indexingSyncRun });
 	const ctx = { cwd } as ExtensionContext;
 
-	const first = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	// The idempotence witness is a real second SUCCESSFUL operation: a second init would
-	// refuse to rebuild the index the first created, and its refusal still reports the
-	// exclude as present. A query through the injected daemon succeeds against the same
-	// exclude state, so a duplicate append would fail it.
-	const second = await tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, ctx);
+	const first = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
+	// The idempotence witness is a real second SUCCESSFUL search over the same exclude state: a
+	// duplicate append would fail it.
+	const second = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
 
-	assert.deepEqual(first.content, [{ type: "text", text: "indexed" }]);
+	assert.deepEqual(first.content, [{ type: "text", text: "daemon answer" }]);
+	assert.equal((first.details as { indexCreated?: true }).indexCreated, true, "the first search records the index it created");
 	assert.equal(second.content[0].text, "daemon answer");
+	assert.equal((second.details as { indexCreated?: true }).indexCreated, undefined, "the second search created nothing");
 	assert.equal(gitOutput(cwd, "status", "--porcelain", "--untracked-files=all"), "A  tracked.txt");
-	assert.deepEqual(excludeLines(cwd), [".codegraph/"], "exactly one exclude line after init and a second successful operation");
+	assert.deepEqual(excludeLines(cwd), [".codegraph/"], "exactly one exclude line after the creation and a second successful search");
 	assert.equal(existsSync(join(cwd, ".gitignore")), false, "never creates or edits a tracked .gitignore");
 	assert.deepEqual((first.details as { localExclude?: unknown }).localExclude, { status: "added", path: excludeFile(cwd) });
 	assert.deepEqual((second.details as { localExclude?: unknown }).localExclude, { status: "present", path: excludeFile(cwd) });
@@ -2700,14 +2804,18 @@ test("CodeGraph init keeps the whole .codegraph index out of git through the loc
 
 test("CodeGraph exclusion appends on a new line and recognizes an equivalent existing pattern", async (t) => {
 	withoutChildEnv(t);
-	const appended = workspace(t);
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const search = createCodeGraphTool(writeIndex, { daemonExplore: daemonOk, rewarm: noRewarm, syncRun: indexingSyncRun });
+
+	const appended = markedWorkspace(t);
 	writeFileSync(excludeFile(appended), "# local\n*.log");
-	await createCodeGraphTool(writeIndex, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd: appended } as ExtensionContext);
+	await search.execute("test", symbolQuery, undefined, undefined, { cwd: appended } as ExtensionContext);
 	assert.equal(readFileSync(excludeFile(appended), "utf8"), "# local\n*.log\n.codegraph/\n");
 
-	const equivalent = workspace(t);
+	const equivalent = markedWorkspace(t);
 	writeFileSync(excludeFile(equivalent), "/.codegraph\n");
-	const result = await createCodeGraphTool(writeIndex, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd: equivalent } as ExtensionContext);
+	const result = await search.execute("test", symbolQuery, undefined, undefined, { cwd: equivalent } as ExtensionContext);
 	assert.equal(readFileSync(excludeFile(equivalent), "utf8"), "/.codegraph\n");
 	assert.equal((result.details as { localExclude?: { status: string } }).localExclude?.status, "present");
 	assert.equal(gitOutput(equivalent, "status", "--porcelain", "--untracked-files=all"), "");
@@ -2715,18 +2823,24 @@ test("CodeGraph exclusion appends on a new line and recognizes an equivalent exi
 
 test("CodeGraph exclusion uses the exclude file git resolves for a linked worktree", async (t) => {
 	withoutChildEnv(t);
+	withTempHome(t);
+	armNoInstallChecks(t);
 	const base = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-worktree-")));
 	t.after(() => rmSync(base, { recursive: true, force: true }));
 	const primary = join(base, "primary");
 	const linked = join(base, "linked");
 	mkdirSync(primary);
 	execFileSync("git", ["init", "-b", "main"], { cwd: primary, stdio: "ignore" });
-	execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture"], { cwd: primary, stdio: "ignore" });
+	// The marker makes the linked worktree one the runtime initializes on demand; it is committed
+	// so the worktree's status below reflects only what the exclusion changes.
+	writeFileSync(join(primary, "package.json"), "{}\n");
+	execFileSync("git", ["add", "package.json"], { cwd: primary, stdio: "ignore" });
+	execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"], { cwd: primary, stdio: "ignore" });
 	execFileSync("git", ["worktree", "add", "-b", "feature", linked], { cwd: primary, stdio: "ignore" });
 
-	const result = await createCodeGraphTool(writeIndex, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd: linked } as ExtensionContext);
+	const result = await createCodeGraphTool(writeIndex, { daemonExplore: daemonOk, rewarm: noRewarm, syncRun: indexingSyncRun }).execute("test", symbolQuery, undefined, undefined, { cwd: linked } as ExtensionContext);
 
-	assert.deepEqual(result.content, [{ type: "text", text: "indexed" }]);
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }]);
 	assert.equal(gitOutput(linked, "status", "--porcelain", "--untracked-files=all"), "");
 	assert.deepEqual(excludeLines(linked), [".codegraph/"]);
 	assert.equal((result.details as { localExclude?: { path: string } }).localExclude?.path, excludeFile(linked));
@@ -2734,6 +2848,7 @@ test("CodeGraph exclusion uses the exclude file git resolves for a linked worktr
 });
 
 test("CodeGraph query excludes an index that already exists, and leaves the exclude file alone without one", async (t) => {
+	withoutChildEnv(t);
 	const indexed = workspace(t);
 	await writeIndex(["init", indexed], { cwd: indexed, maxBuffer: 1 });
 	const daemonFound: DaemonExplore = async () => ({ status: "ok", text: "found" });
@@ -2760,6 +2875,7 @@ test("CodeGraph query excludes an index that already exists, and leaves the excl
 });
 
 test("CodeGraph query does not treat a .codegraph directory without codegraph.db as an index", async (t) => {
+	withoutChildEnv(t);
 	const partial = workspace(t);
 	mkdirSync(join(partial, ".codegraph"));
 	writeFileSync(join(partial, ".codegraph", ".gitignore"), "*\n!.gitignore\n");
@@ -2778,6 +2894,7 @@ test("CodeGraph query does not treat a .codegraph directory without codegraph.db
 	assert.equal((result.details as { localExclude?: unknown }).localExclude, undefined);
 });
 test("a search that waited on the daemon or the CLI still excludes an index published meanwhile", async (t) => {
+	withoutChildEnv(t);
 	// The daemon path: session readiness publishes the index while the search awaits the daemon's answer.
 	const daemonCwd = workspace(t);
 	const viaDaemon = await createCodeGraphTool(async () => ({ stdout: "found", stderr: "" }), {
@@ -2810,6 +2927,7 @@ test("a search that waited on the daemon or the CLI still excludes an index publ
 
 
 test("CodeGraph query prefers the daemon socket and never spawns the CLI", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	let runnerCalls = 0;
 	const tool = createCodeGraphTool(
@@ -2871,6 +2989,7 @@ test("a daemon that never answers tries twice, warms once, then answers through 
 });
 
 test("a hung daemon also falls back to the CLI", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	let runnerCalls = 0;
 	const tool = createCodeGraphTool(
@@ -2940,6 +3059,7 @@ test("a failed daemon chain skips the daemon for the rest of the turn", async (t
 });
 
 test("a startup wedge verdict survives the first prompt boundary until its own expiry", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const restore = armStartupDaemonSkipForTest(cwd);
 	t.after(restore);
@@ -2963,6 +3083,7 @@ test("a startup wedge verdict survives the first prompt boundary until its own e
 });
 
 test("a startup wedge recorded through a symlink spelling still bypasses the daemon", async (t) => {
+	withoutChildEnv(t);
 	const root = workspace(t);
 	const holder = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-skip-alias-")));
 	t.after(() => rmSync(holder, { recursive: true, force: true }));
@@ -2988,6 +3109,7 @@ test("a startup wedge recorded through a symlink spelling still bypasses the dae
 });
 
 test("an older search's daemon failure never demotes an unexpired startup bypass", async (t) => {
+	withoutChildEnv(t);
 	withPlatform(t, "linux");
 	const cwd = workspace(t);
 	const ctx = { cwd } as ExtensionContext;
@@ -3037,6 +3159,7 @@ test("an older search's daemon failure never demotes an unexpired startup bypass
 });
 
 test("an expired startup bypass makes way for a fresh prompt-scoped one in the same prompt", async (t) => {
+	withoutChildEnv(t);
 	withPlatform(t, "linux");
 	const cwd = workspace(t);
 	const restore = armStartupDaemonSkipForTest(cwd);
@@ -3074,6 +3197,7 @@ test("an expired startup bypass makes way for a fresh prompt-scoped one in the s
 });
 
 test("when the daemon and the CLI both fail, the search reports the standard failure", async (t) => {
+	withoutChildEnv(t);
 	const cwd = workspace(t);
 	const daemonDown: DaemonExplore = async () => ({ status: "unavailable" });
 	const warmOk = async () => true;
@@ -3099,6 +3223,7 @@ test("when the daemon and the CLI both fail, the search reports the standard fai
 });
 
 test("a daemon miss recovers after one warm-up attempt", async (t) => {
+	withoutChildEnv(t);
 	withPlatform(t, "linux");
 	const cwd = workspace(t);
 	const answers: Array<{ status: "ok"; text: string } | { status: "unavailable" }> = [
@@ -3533,284 +3658,185 @@ test("a superseded session's index notices are discarded, not delivered through 
 	await awaitWarmTail(b.notices);
 });
 
-test("init runs the CLI with the workspace, never the daemon, and never triggers a sync", async (t) => {
+test("a query or an explore in a workspace without an index brings the index up through the runtime's seed-or-init path, then answers", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const calls: Array<{ args: readonly string[]; cwd: string }> = [];
-	let daemonCalls = 0;
-	let syncCalls = 0;
-	const tool = createCodeGraphTool(
-		async (args, options) => {
-			calls.push({ args, cwd: options.cwd });
-			return { stdout: "indexed", stderr: "" };
-		},
-		{
-			daemonExplore: async () => {
-				daemonCalls += 1;
-				return { status: "ok", text: "daemon answer" };
-			},
-			syncRun: async () => {
-				syncCalls += 1;
-				return true;
-			},
-			initLock: lockAcquired,
-		},
-	);
+	withTempHome(t);
+	const checks = armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
+	// The runtime's own commands, in the order they run: the init the readiness pass runs for a
+	// workspace without an index, then the refresh every search awaits. The init writes the
+	// database the way the real CLI leaves one.
+	const runs: Array<{ args: string[]; cwd: string }> = [];
+	const syncRun: CodegraphRun = async (args, at) => {
+		runs.push({ args: [...args], cwd: at });
+		if (args[0] === "init") await writeIndex([...args], { cwd: at, maxBuffer: 1 });
+		return true;
+	};
+	const tool = createCodeGraphTool(async () => ({ stdout: "unexpected cli answer", stderr: "" }), { daemonExplore: daemonOk, rewarm: noRewarm, syncRun });
 
-	const result = await tool.execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
+	const queried = await tool.execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
 
-	assert.deepEqual(result.content, [{ type: "text", text: "indexed" }]);
-	assert.deepEqual(calls, [{ args: ["init", cwd], cwd }]);
-	assert.equal(daemonCalls, 0, "init never consults the daemon");
-	await settled();
-	assert.equal(syncCalls, 0, "init never triggers the background sync");
-});
-test("explicit init runs under the cross-session init lock: a held lock fails closed, and the lock is always released", async (t) => {
-	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
-	let runnerCalls = 0;
-	let releases = 0;
-	const acquired: InitLockOutcome = { outcome: "acquired", release: () => { releases += 1; }, adopt: () => {} };
-	const outcomes: InitLockOutcome[] = [{ outcome: "skipped" }, { outcome: "present" }, acquired, acquired];
-	let failNextInit = false;
-	const tool = createCodeGraphTool(async () => {
-		runnerCalls += 1;
-		if (failNextInit) throw new Error("CodeGraph exited with status 1");
-		return { stdout: "indexed", stderr: "" };
-	}, { initLock: async () => outcomes.shift() ?? acquired });
-
-	const skipped = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 0, "a lock that stays held never runs a second concurrent init");
-	assert.match(skipped.content[0].text, /held by another session/);
-	assert.equal((skipped.details as { status?: string }).status, "failed");
-
-	const present = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 0, "an index that appeared while the lock was waited on is not rebuilt");
-	assert.match(present.content[0].text, /an index already exists/);
-	assert.equal((present.details as { status?: string }).status, "failed");
-
-	const ok = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.deepEqual(ok.content, [{ type: "text", text: "indexed" }]);
-	failNextInit = true;
-	const failed = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.match(failed.content[0].text, /CodeGraph failed to run/);
-	assert.equal(runnerCalls, 2);
-	assert.equal(releases, 2, "the lock is released however init ends");
-});
-
-test("explicit init hands the spawned child to the init lease, as readiness does", async (t) => {
-	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
-	const adopted: Array<[number, boolean]> = [];
-	const tool = createCodeGraphTool(async (_args, options) => {
-		options.onSpawn?.(4242, true);
-		return { stdout: "indexed", stderr: "" };
-	}, {
-		initLock: async () => ({
-			outcome: "acquired" as const,
-			release: () => {},
-			adopt: (pid: number, proxy: boolean) => {
-				adopted.push([pid, proxy]);
-			},
-		}),
+	assert.deepEqual(queried.content, [{ type: "text", text: "daemon answer" }]);
+	assert.deepEqual(runs, [
+		{ args: ["init", "-y"], cwd },
+		{ args: ["sync", "-q"], cwd },
+	], "the readiness pass initializes first; the search's own refresh runs only once the index exists");
+	assert.ok(existsSync(join(cwd, ".codegraph", "codegraph.db")), "the index exists once the search answered");
+	assert.equal(checks.installs(), 1, "the pass consulted the install check exactly once");
+	assert.equal(checks.updates(), 1, "the pass consulted the update check exactly once");
+	assert.equal(existsSync(lockPathFor(cwd, "init")), false, "the init lease the pass took is released once it ended");
+	assert.deepEqual(queried.details, {
+		operation: "query",
+		cwd,
+		args: queryArguments(cwd),
+		viaDaemon: true,
+		syncTriggered: true,
+		indexCreated: true,
+		localExclude: { status: "added", path: excludeFile(cwd) },
 	});
 
-	await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
+	// An explore takes the same path: created on demand, refreshed, then answered.
+	const explored = markedWorkspace(t);
+	runs.length = 0;
+	const result = await tool.execute("test", { operation: "explore", query: "symbol" }, undefined, undefined, { cwd: explored } as ExtensionContext);
 
-	assert.deepEqual(adopted, [[4242, true]], "the runner's spawned child reaches the lease's adopt hook");
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }]);
+	assert.deepEqual(runs, [
+		{ args: ["init", "-y"], cwd: explored },
+		{ args: ["sync", "-q"], cwd: explored },
+	]);
+	assert.ok(existsSync(join(explored, ".codegraph", "codegraph.db")));
+	assert.deepEqual(result.details, {
+		operation: "explore",
+		cwd: explored,
+		args: ["explore", "--path", explored, "--max-files", "10", "--", "symbol"],
+		viaDaemon: true,
+		syncTriggered: true,
+		indexCreated: true,
+		localExclude: { status: "added", path: excludeFile(explored) },
+	});
 });
-
-test("the default runner reports the real spawned child to the init lease", async (t) => {
+test("the on-demand init runs under the cross-session init lock: it waits out a lock another session holds and releases its own once the search ran", async (t) => {
 	withoutChildEnv(t);
-	const binDir = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-adopt-bin-")));
-	t.after(() => rmSync(binDir, { recursive: true, force: true }));
-	const entryScript = writeCodeGraphPackage(binDir, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
-	writePwdGitShim(binDir);
-	const cwd = workspace(t);
-	withWindowsPath(t, binDir);
-	withPlatform(t, "win32");
-	const adopted: Array<[number, boolean]> = [];
-	// The pinned entry keeps the real process boundary under test on every host: the resolver
-	// answers process.execPath + the fixture's npm-shim.js, so no CodeGraph installation is
-	// needed and the handcrafted .cmd's rejection cannot skip the spawn.
-	const restoreResolver = armCodegraphEntryResolverForTest(() => ({ status: "entry", entry: { node: process.execPath, script: entryScript } }));
-	t.after(restoreResolver);
-
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
+	// Another session's live init lease on this workspace: the readiness pass must wait for it
+	// instead of starting a second init beside the holder.
+	const held = await acquireInitLock(cwd);
+	assert.equal(held.outcome, "acquired", "the fixture holds the init lease");
+	let released = false;
+	const releaseHeld = (): void => {
+		if (released) return;
+		released = true;
+		if (held.outcome === "acquired") held.release();
+	};
+	t.after(releaseHeld);
+	const events: string[] = [];
 	const tool = createCodeGraphTool(undefined, {
-		initLock: async () => ({
-			outcome: "acquired" as const,
-			release: () => {},
-			adopt: (pid: number, proxy: boolean) => {
-				adopted.push([pid, proxy]);
-			},
-		}),
+		daemonExplore: async () => {
+			events.push("query");
+			return { status: "ok", text: "daemon answer" };
+		},
+		rewarm: noRewarm,
+		syncRun: async (args, at) => {
+			events.push([...args].join(" "));
+			if (args[0] === "init") await writeIndex([...args], { cwd: at, maxBuffer: 1 });
+			return true;
+		},
 	});
 
-	await tool.execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
-
-	assert.equal(adopted.length, 1, "exactly one spawn is reported to the lease");
-	assert.ok((adopted[0]?.[0] ?? 0) > 0, "the report carries the real child pid");
-	assert.equal(adopted[0]?.[1], true, "a win32 spawn is reported as a proxy pid, like the readiness runner");
+	const search = tool.execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+	let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		deadlineTimer = setTimeout(() => reject(new Error("the search never settled once the held lock was released")), 4_000);
+	});
+	let result: Awaited<typeof search>;
+	try {
+		// Long after the pass has reached the lease, and well inside one poll of its wait loop:
+		// nothing may run while the other session holds the lock.
+		await new Promise<void>((resolve) => setTimeout(resolve, 100));
+		assert.deepEqual(events, [], "no index command starts beside the holder");
+		releaseHeld();
+		result = await Promise.race([search, deadline]);
+	} finally {
+		// Every exit path releases the fixture's lease and drops the deadline: a failed assertion
+		// must neither park the pass on a lock nothing opens nor leave a timer whose stray
+		// rejection would fail whichever test runs next.
+		releaseHeld();
+		clearTimeout(deadlineTimer);
+		void search.catch(() => { /* already reported by the deadline or the assertions */ });
+	}
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }]);
+	assert.deepEqual(events, ["init -y", "sync -q", "query"], "the init runs only once the holder released; then the search refreshes and answers");
+	assert.equal(existsSync(lockPathFor(cwd, "init")), false, "the lease the pass took is released once the search ran");
 });
 
-test("operation init refuses to rebuild an existing index without the explicit override, like the bash guard", async (t) => {
+
+
+test("a workspace that already has an index syncs, then searches, with no index brought up on the side", async (t) => {
 	withoutChildEnv(t);
+	withTempHome(t);
+	const checks = armNoInstallChecks(t);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
-	const ctx = { cwd } as ExtensionContext;
-	const previousOverride = process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	t.after(() => {
-		if (previousOverride === undefined) delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-		else process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = previousOverride;
-	});
-	let runnerCalls = 0;
-	let lockAcquisitions = 0;
-	const tool = createCodeGraphTool(async () => {
-		runnerCalls += 1;
-		return { stdout: "rebuilt", stderr: "" };
-	}, {
-		initLock: async () => {
-			lockAcquisitions += 1;
-			return { outcome: "acquired" as const, release: () => {}, adopt: () => {} };
+	const events: string[] = [];
+	const tool = createCodeGraphTool(async () => ({ stdout: "unexpected cli answer", stderr: "" }), {
+		daemonExplore: async () => {
+			events.push("query");
+			return { status: "ok", text: "daemon answer" };
+		},
+		rewarm: noRewarm,
+		syncRun: async (args) => {
+			events.push([...args].join(" "));
+			return true;
 		},
 	});
 
-	const refused = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 0, "an indexed workspace is never rebuilt from the tool");
-	assert.equal(lockAcquisitions, 0, "the guard refuses before touching the init lock");
-	assert.match(refused.content[0].text, /an index already exists/);
-	assert.match(refused.content[0].text, /GENTLE_CODEGRAPH_ALLOW_INDEX=1/);
-	assert.equal((refused.details as { status?: string }).status, "failed");
+	const result = await tool.execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
 
-	process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = "1";
-	const rebuilt = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 1, "the explicit override allows the deliberate rebuild");
-	assert.equal(lockAcquisitions, 1, "the override still runs under the init lock");
-	assert.match(rebuilt.content[0].text, /rebuilt/);
-});
-
-test("init rechecks index presence after acquiring a lock another initializer finished behind", async (t) => {
-	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
-	const previousOverride = process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	t.after(() => {
-		if (previousOverride === undefined) delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-		else process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = previousOverride;
-	});
-	let runnerCalls = 0;
-	let releases = 0;
-	// The pre-check sees an index-less workspace; while this call waits on the lock, the other
-	// initializer finishes AND releases, so acquisition succeeds with the database in place.
-	const initLock = async (): Promise<InitLockOutcome> => {
-		await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
-		return { outcome: "acquired", release: () => { releases += 1; }, adopt: () => {} };
-	};
-	const tool = createCodeGraphTool(async () => {
-		runnerCalls += 1;
-		return { stdout: "rebuilt", stderr: "" };
-	}, { initLock });
-
-	const refused = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-
-	assert.equal(runnerCalls, 0, "the completed index is never rebuilt over the shared daemon");
-	assert.equal(releases, 1, "the acquired lock is released when init stands down");
-	assert.match(refused.content[0].text, /an index already exists/);
-	assert.match(refused.content[0].text, /GENTLE_CODEGRAPH_ALLOW_INDEX=1/);
-	assert.equal((refused.details as { status?: string }).status, "failed");
-
-	process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = "1";
-	await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 1, "the explicit override still allows the deliberate rebuild after the recheck");
-	assert.equal(releases, 2, "the lock is released however init ends");
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }]);
+	assert.deepEqual(events, ["sync -q", "query"], "the refresh runs before the search, and nothing else runs");
+	assert.equal(checks.installs(), 0, "an indexed workspace never starts the readiness pass");
+	assert.equal(checks.updates(), 0);
+	assert.equal((result.details as { syncTriggered?: boolean }).syncTriggered, true);
+	assert.equal((result.details as { indexCreated?: true }).indexCreated, undefined, "no index was created for this search");
 });
 
 
-test("init rechecks the .codegraph identity under the acquired lease, override included", async (t) => {
+
+
+test("a search in a workspace whose index state is unknown brings no index up: nothing initializes on a guess", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
-	const previousOverride = process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	t.after(() => {
-		if (previousOverride === undefined) delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-		else process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = previousOverride;
-	});
-	const outside = join(cwd, "outside-index");
-	mkdirSync(outside);
-	let runnerCalls = 0;
-	let releases = 0;
-	// While this init waits on the lease, .codegraph becomes a link to another checkout's
-	// empty index directory: the database reads absent, but initializing would write through
-	// the link into that other checkout.
-	const initLock = async (): Promise<InitLockOutcome> => {
-		// A directory junction: a runner that cannot create directory symlinks can still create
-		// one, so the fixture reaches the post-lock refusal instead of throwing before initLock
-		// returns an acquired lease. Node ignores the type argument on POSIX.
-		symlinkSync(outside, join(cwd, ".codegraph"), "junction");
-		return { outcome: "acquired", release: () => { releases += 1; }, adopt: () => {} };
-	};
-	const tool = createCodeGraphTool(async () => {
-		runnerCalls += 1;
-		return { stdout: "indexed", stderr: "" };
-	}, { initLock });
-
-	const refused = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 0, "the runner never initializes through a replaced .codegraph link");
-	assert.equal(releases, 1, "the acquired lock is released when init stands down");
-	assert.match(refused.content[0].text, /CodeGraph failed to run/);
-	assert.equal((refused.details as { status?: string }).status, "failed");
-
-	rmSync(join(cwd, ".codegraph"), { force: true });
-	process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = "1";
-	const overrideRefused = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 0, "the identity check is independent of the rebuild override");
-	assert.equal(releases, 2, "the override path releases its lock too");
-	assert.match(overrideRefused.content[0].text, /CodeGraph failed to run/);
-});
-
-test("init after an acquired lock runs only for an absent index: unknown stands down unless overridden", async (t) => {
-	// The init refusal under test is the lock-ordered stand-down, not the subagent-child refusal:
-	// a test runner that is itself flagged as a child (GENTLE_PI_AGENTS_CHILD=1) would refuse one
-	// step earlier and never acquire the lock, so this runs as a plain parent session.
-	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const ctx = { cwd } as ExtensionContext;
-	const previousOverride = process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-	t.after(() => {
-		if (previousOverride === undefined) delete process.env.GENTLE_CODEGRAPH_ALLOW_INDEX;
-		else process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = previousOverride;
-	});
+	withTempHome(t);
+	const checks = armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
 	// The "unknown" index state — an unreadable .codegraph — reached through the injected
 	// reader: no filesystem fixture fails a stat on every runner (a self-referential symlink
-	// needs privileges on Windows), and indexExists() alone treats unknown as no index, so
-	// an unfenced init would rebuild on a guess.
+	// needs privileges on Windows), and indexExists() alone treats unknown as no index, so an
+	// unfenced on-demand bring-up would initialize on a guess.
 	const restoreIndexState = armIndexStateForTest((): IndexState => "unknown");
 	t.after(restoreIndexState);
-	let runnerCalls = 0;
-	let releases = 0;
+	const runs: string[][] = [];
 	const tool = createCodeGraphTool(async () => {
-		runnerCalls += 1;
-		return { stdout: "rebuilt", stderr: "" };
-	}, { initLock: async () => ({ outcome: "acquired" as const, release: () => { releases += 1; }, adopt: () => {} }) });
+		runs.push(["cli"]);
+		return { stdout: "cli answer", stderr: "" };
+	}, {
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		syncRun: async (args) => {
+			runs.push([...args]);
+			return true;
+		},
+	});
 
-	const refused = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
+	const result = await tool.execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
 
-	assert.equal(runnerCalls, 0, "an unknown index state never authorizes a rebuild on a guess");
-	assert.equal(releases, 1, "the acquired lock is released when init stands down");
-	assert.match(refused.content[0].text, /an index already exists/);
-	assert.match(refused.content[0].text, /GENTLE_CODEGRAPH_ALLOW_INDEX=1/);
-	assert.equal((refused.details as { status?: string }).status, "failed");
-
-	process.env.GENTLE_CODEGRAPH_ALLOW_INDEX = "1";
-	const rebuilt = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls, 1, "the explicit override still authorizes the deliberate rebuild of an unknown state");
-	assert.equal(releases, 2, "the lock is released however init ends");
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }], "the search itself proceeds exactly as it does without an index");
+	assert.deepEqual(runs, [], "neither an init nor a sync runs on a guess");
+	assert.equal(checks.installs(), 0, "no readiness pass starts for an unknown state");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false, "nothing was created");
+	assert.equal((result.details as { syncTriggered?: boolean }).syncTriggered, undefined);
 });
 
 test("every search awaits its refresh before the query runs", async (t) => {
@@ -3915,18 +3941,23 @@ test("a subagent child never triggers the background sync", async (t) => {
 	assert.deepEqual(calls, []);
 });
 
-test("a subagent child init is refused: index creation is parent-session-owned", async (t) => {
-	const cwd = workspace(t);
-	const runnerCalls: Array<{ args: readonly string[]; cwd: string }> = [];
-	let lockAcquisitions = 0;
-	const childInitLock = async (): Promise<InitLockOutcome> => {
-		lockAcquisitions += 1;
-		return { outcome: "acquired", release: () => {}, adopt: () => {} };
-	};
-	const tool = createCodeGraphTool(async (args, options) => {
-		runnerCalls.push({ args, cwd: options.cwd });
-		return { stdout: "indexed", stderr: "" };
-	}, { initLock: childInitLock });
+test("a subagent child's search in a workspace without an index is refused: index creation is parent-session-owned", async (t) => {
+	withTempHome(t);
+	const checks = armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
+	const runs: string[][] = [];
+	let daemonCalls = 0;
+	const tool = createCodeGraphTool(undefined, {
+		daemonExplore: async () => {
+			daemonCalls += 1;
+			return { status: "ok", text: "daemon answer" };
+		},
+		rewarm: noRewarm,
+		syncRun: async (args) => {
+			runs.push([...args]);
+			return true;
+		},
+	});
 	const ctx = { cwd } as ExtensionContext;
 	const previous = process.env.GENTLE_PI_AGENTS_CHILD;
 	process.env.GENTLE_PI_AGENTS_CHILD = "1";
@@ -3935,61 +3966,83 @@ test("a subagent child init is refused: index creation is parent-session-owned",
 		else process.env.GENTLE_PI_AGENTS_CHILD = previous;
 	});
 
-	// S1: the child guard refuses before the CLI runner is ever invoked, leaving no partial index.
-	const refused = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.equal(runnerCalls.length, 0, "the child guard refuses before the CLI runner is invoked");
-	assert.equal(lockAcquisitions, 0, "the child guard refuses before touching the cross-session init lock");
+	// The child guard refuses before anything is brought up: no pass, no index command, no
+	// search, and no partial index.
+	const refused = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
 	assert.deepEqual(refused.content, [{
 		type: "text",
 		text: "CodeGraph init is refused in a subagent child: index creation is parent-session-owned. Query and explore the shared index instead; the parent session owns init.",
 	}]);
 	assert.deepEqual(refused.details, {
 		status: "failed",
-		operation: "init",
+		operation: "query",
 		cwd,
 		fallback: "Use read, grep, and find for this exploration.",
 	});
+	assert.equal(checks.installs(), 0, "the child guard refuses before any readiness pass starts");
+	assert.deepEqual(runs, [], "the child guard refuses before any index command could run");
+	assert.equal(daemonCalls, 0, "a refused search never asks the daemon");
 	assert.equal(existsSync(join(cwd, ".codegraph")), false, "the refusal builds no partial index");
 
-	// S2: without the child flag the same call reaches the CLI runner exactly as before.
+	// Without the child flag the same search brings the index up itself: the parent session owns it.
 	delete process.env.GENTLE_PI_AGENTS_CHILD;
-	const allowed = await tool.execute("test", { operation: "init" }, undefined, undefined, ctx);
-	assert.deepEqual(allowed.content, [{ type: "text", text: "indexed" }]);
-	assert.deepEqual(runnerCalls, [{ args: ["init", cwd], cwd }]);
+	const allowed = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
+	assert.deepEqual(allowed.content, [{ type: "text", text: "daemon answer" }]);
+	assert.equal(checks.installs(), 1, "the same search as a parent session runs the readiness pass");
+	assert.deepEqual(runs, [["init", "-y"]], "the parent session's pass runs the init the child was refused");
 });
 
-test("CodeGraph init still succeeds and reports when git is unavailable for the local exclusion", async (t) => {
+test("a search that created the index on demand still answers and reports when git is unavailable for the local exclusion", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
 	const empty = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-nogit-")));
 	const originalPath = process.env.PATH;
 	t.after(() => {
 		process.env.PATH = originalPath;
 		rmSync(empty, { recursive: true, force: true });
 	});
-	const result = await createCodeGraphTool(async (args, options) => {
-		const output = await writeIndex(args, options);
-		process.env.PATH = empty; // git disappears after the workspace check
-		return output;
-	}, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
+	const tool = createCodeGraphTool(undefined, {
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		syncRun: async (args, at) => {
+			if (args[0] === "init") await writeIndex([...args], { cwd: at, maxBuffer: 1 });
+			process.env.PATH = empty; // git disappears once the index exists
+			return true;
+		},
+	});
+	const result = await tool.execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
 	process.env.PATH = originalPath;
 
-	assert.match(result.content[0].text, /^indexed\n\n/);
-	assert.match(result.content[0].text, /\.codegraph\/ is not excluded from git locally/);
-	assert.match(result.content[0].text, /keep \.codegraph\/ out of the change/i);
+	assert.ok((result.content[0]?.text ?? "").startsWith("daemon answer" + String.fromCharCode(10) + String.fromCharCode(10)), "the search answered through the daemon");
+	assert.ok((result.content[0]?.text ?? "").includes(".codegraph/ is not excluded from git locally"), "the failed exclusion is reported beside the answer");
+	assert.match(result.content[0]?.text ?? "", /keep .*codegraph.* out of the change/i);
+	assert.equal((result.details as { indexCreated?: true }).indexCreated, true, "the index was created before the exclusion was attempted");
 	assert.equal((result.details as { localExclude?: { status: string } }).localExclude?.status, "failed");
 	assert.deepEqual(excludeLines(cwd), []);
 });
 
-test("CodeGraph excludes a partial index left behind by a failed init without changing the fallback text", async (t) => {
+test("a failed index creation still excludes the index files it left behind, without changing the failure text", async (t) => {
 	withoutChildEnv(t);
-	const cwd = workspace(t);
-	const result = await createCodeGraphTool(async (args, options) => {
-		await writeIndex(args, options);
-		throw new Error("CodeGraph exited with status 1");
-	}, { initLock: lockAcquired }).execute("test", { operation: "init" }, undefined, undefined, { cwd } as ExtensionContext);
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
+	const result = await createCodeGraphTool(undefined, {
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		// The runtime's init writes the index and then fails, every attempt: what it left behind
+		// is still this workspace's .codegraph, which must stay out of the change.
+		syncRun: async (args, at) => {
+			if (args[0] === "init") await writeIndex([...args], { cwd: at, maxBuffer: 1 });
+			return false;
+		},
+	}).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
 
-	assert.deepEqual(result.content, [{ type: "text", text: "CodeGraph failed to run. Use read, grep, and find for this exploration." }]);
+	assert.deepEqual(result.content, [{
+		type: "text",
+		text: `CodeGraph could not create the index before searching: codegraph init failed in ${cwd} after ${INIT_RETRY_COUNT} retries; run "codegraph init" manually`,
+	}]);
 	assert.equal((result.details as { status: string }).status, "failed");
 	assert.equal((result.details as { localExclude?: { status: string } }).localExclude?.status, "added");
 	assert.equal(gitOutput(cwd, "status", "--porcelain", "--untracked-files=all"), "");

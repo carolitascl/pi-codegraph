@@ -6,17 +6,22 @@ import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveCodegraphShimState, type CodegraphShimResolution } from "../lib/codegraph-cli-resolve.ts";
 import { exploreViaDaemon, MAX_REPLY_CHARS, type DaemonCallResult } from "../lib/codegraph-daemon.ts";
-import { acquireInitLock, type InitLockOutcome } from "../lib/codegraph-lease.ts";
 import { seedWorktreeIndex } from "../lib/codegraph-seed.ts";
-import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, prepareReadiness, runCodegraph, runCodegraphSeedSync, syncBeforeSearch, warmUpDaemon, warmUpDaemonDetailed, WARMUP_TIMEOUT_MS, type SearchSyncInput, type IndexState, type IndexAction, type SessionStartReason, type WarmUpOutcome } from "../lib/codegraph-readiness.ts";
+import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, planIndexAction, prepareReadiness, runCodegraph, runCodegraphSeedSync, syncBeforeSearch, warmUpDaemon, warmUpDaemonDetailed, WARMUP_TIMEOUT_MS, type IndexAction, type IndexState, type ReadinessInput, type ReadinessResult, type SearchSyncInput, type SessionStartReason, type WarmUpOutcome } from "../lib/codegraph-readiness.ts";
 import { ensureDirectExposureInAgentHomes, type EnsureExposureIo } from "../lib/codegraph-mcp-exposure.ts";
 import type { CodegraphUpdateCheck, InstallOutcome } from "../lib/codegraph-update.ts";
 
 const CODEGRAPH_OPERATION = {
-	INIT: "init",
 	QUERY: "query",
 	EXPLORE: "explore",
 } as const;
+
+/** The operation the tool no longer has. It stays out of CODEGRAPH_OPERATION and out of the
+ * schema enum on purpose — those list what the tool does — so a caller that ignores the schema
+ * and asks for it anyway runs nothing and gets RETIRED_INIT_REASON instead: the tool brings the
+ * index up itself before a search in a workspace without one. */
+const RETIRED_INIT_OPERATION = "init";
+const RETIRED_INIT_REASON = "CodeGraph has no init operation: the tool creates the index itself before a query or an explore when the workspace has none.";
 
 const CODEGRAPH_STATUS = {
 	UNAVAILABLE: "unavailable",
@@ -72,6 +77,9 @@ interface CodeGraphToolSuccessDetails {
 	localExclude?: CodeGraphLocalExclude;
 	viaDaemon?: boolean;
 	syncTriggered?: boolean;
+	/** Present when this search found the workspace without an index and the runtime's seed-or-init
+	 * pass created one before the search ran. */
+	indexCreated?: true;
 }
 
 /** One shaped tool result: content plus success or fallback details. */
@@ -107,11 +115,13 @@ const MAX_OUTPUT_CHARS = 100_000;
 const PROCESS_MAX_BUFFER = 3 * MAX_REPLY_CHARS;
 const FALLBACK_INSTRUCTIONS = "Use read, grep, and find for this exploration.";
 // A subagent child (CHILD_ENV) never starts an index operation of its own: index creation is
-// parent-session-owned, so the child init guard refuses instead of reaching the CLI runner.
+// parent-session-owned, so a child's search in a workspace without an index refuses here instead
+// of bringing the index up.
 const CHILD_INIT_REFUSAL = "CodeGraph init is refused in a subagent child: index creation is parent-session-owned. Query and explore the shared index instead; the parent session owns init.";
-// each daemon query attempt is bounded, so a hung daemon on a slow filesystem (for example a
-// WSL /mnt mount) cannot block the turn indefinitely (#1901); init is the legitimately slow
-// first index, so only the user's signal bounds it.
+// each daemon query attempt is bounded, so a hung daemon on a slow filesystem (for example
+// a WSL /mnt mount) cannot block the turn indefinitely (#1901); the on-demand index bring-up
+// is the legitimately slow first index, so this budget never bounds it — only the caller's
+// own signal ends that wait.
 const CODEGRAPH_QUERY_TIMEOUT_MS = 180_000;
 const execFileAsync = promisify(execFile);
 const GIT_ROOT_REQUIRED = "CodeGraph requires a real Git project root equal to the current workspace.";
@@ -299,8 +309,9 @@ function resolveWorkspaceCwd(cwd: string, gitRun: GitRun = defaultGitRun): strin
 /**
  * Whether a workspace validates as the project root readiness may initialize: validation has
  * already compared directories by identity, so a different spelling of a valid Git root — a
- * symlink to it — counts too. Exported as a test seam: the production caller is the
- * session-start readiness wiring only.
+ * symlink to it — counts too. Exported as a test seam: the production callers are the two
+ * readiness passes in this file, the session-start wiring and a search's on-demand index
+ * bring-up.
  */
 export function isWorkspaceProjectRoot(workspace: string): boolean {
 	try {
@@ -337,7 +348,7 @@ function assertSafeIndexDirectory(cwd: string): void {
  * there) — so the suite arms the state instead of building it. Production never arms it. */
 let indexStateRead: (cwd: string) => IndexState = indexState;
 
-/** Test seam for the init and search gates' index reads; the restore puts the real
+/** Test seam for the on-demand bring-up and search gates' index reads; the restore puts the real
  * tri-state back. Exercised only by the test suite; not part of the tool's runtime surface. */
 export function armIndexStateForTest(read: ((cwd: string) => IndexState) | undefined): () => void {
 	const previous = indexStateRead;
@@ -1071,7 +1082,6 @@ function requireQuery(query: string | undefined): string {
 }
 
 function commandArguments(parameters: CodeGraphToolParameters, cwd: string): string[] {
-	if (parameters.operation === CODEGRAPH_OPERATION.INIT) return [CODEGRAPH_OPERATION.INIT, cwd];
 	// query and explore share the argument shape; only the limit flag name differs.
 	const query = requireQuery(parameters.query);
 	const limitFlag = parameters.operation === CODEGRAPH_OPERATION.QUERY ? "--limit" : "--max-files";
@@ -1615,7 +1625,8 @@ export const START_NOTICE_DELAY_MS = 250;
 export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: SearchSyncInput["run"] = runCodegraph, opts?: { indexed?: boolean; registryDir?: string; sleep?: (ms: number) => Promise<void> }): Promise<boolean> {
 	if (process.env[CHILD_ENV] === "1") return false;
 	// Nothing to refresh without an index: an unindexed workspace must not spawn a doomed
-	// sync CLI call (plus failure notices) every query — init owns the first index.
+	// sync CLI call (plus failure notices) every query — the on-demand bring-up before this
+	// call owns the first index.
 	if (!(opts?.indexed ?? indexExists(cwd))) return false;
 	// Windows pays a full CLI startup per pre-query sync (S4): a root whose last sync settled
 	// successfully inside the freshness window is already served by it — straight to the query.
@@ -1682,6 +1693,54 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 	return true;
 }
 
+/** The on-demand bring-up of a workspace's missing index: the readiness pass's verdict, plus the
+ * index outcome that pass reported to this call — absent when the call joined a session start's
+ * pass already in flight, whose callbacks belong to that session. */
+interface IndexBringUp {
+	result: ReadinessResult;
+	indexed?: Parameters<NonNullable<ReadinessInput["onIndexed"]>>[0];
+}
+
+/**
+ * Brings the index of a workspace that has none up before a search, through the runtime's own
+ * seed-or-init path: prepareReadiness, the pass a session start runs — a linked worktree with a
+ * main-checkout index is seeded, anything else is initialized under the init lease — with the
+ * session start's own seed, workspace guard, and install and update checks. Unlike a session
+ * start the call awaits the pass to its end.
+ */
+async function bringIndexUp(cwd: string, registryDir: string | undefined, run: SearchSyncInput["run"]): Promise<IndexBringUp> {
+	let indexed: IndexBringUp["indexed"];
+	const result = await prepareReadiness({
+		cwd,
+		registryDir,
+		// A search carries no session-start reason; only "reload" skips a pass, so the on-demand
+		// pass rides the reason of a session that starts cold in this project.
+		reason: "startup",
+		env: process.env,
+		isProjectRoot: isWorkspaceProjectRoot,
+		run,
+		seed: async (workspace) => seedWorktreeIndex({ cwd: workspace, run: runCodegraphSeedSync }),
+		// No daemon is warmed here: the search's own warm chain follows the pass, and it bounds
+		// its wait by the attempt budget where a session start's warm-up would spend its own.
+		warm: async () => false,
+		// The armed test seam replaces the install and update checks wholesale; unset keys keep
+		// the real ones.
+		...(readinessChecks?.installCheck !== undefined ? { installCheck: readinessChecks.installCheck } : {}),
+		...(readinessChecks?.updateCheck !== undefined ? { updateCheck: readinessChecks.updateCheck } : {}),
+		onIndexed: (outcome) => {
+			indexed = outcome;
+		},
+	});
+	return { result, indexed };
+}
+
+/** The first line of a failed on-demand bring-up: the pass's own error when it carried one, and
+ * otherwise the notice a session start gives the same failure. */
+function indexBringUpFailure(cwd: string, bringUp: IndexBringUp): string {
+	const notice = indexedNotice({ ...(bringUp.indexed ?? { action: bringUp.result.action }), ok: false }, cwd);
+	return firstLineOf(bringUp.result.error ?? notice?.text ?? "the index was not created");
+}
+
 export function createCodeGraphTool(
 	runner: CodeGraphRunner = runCodeGraphCommand,
 	{
@@ -1714,7 +1773,6 @@ export function createCodeGraphTool(
 		}, registryDir),
 		syncRun = runCodegraph,
 		gitRun = defaultGitRun,
-		initLock = acquireInitLock,
 		awaitedRetryWarm,
 		registryDir,
 	}: {
@@ -1726,12 +1784,11 @@ export function createCodeGraphTool(
 		warm?: (cwd: string, timeoutMs: number) => Promise<boolean>;
 		/** Lazily re-warms a daemon that died mid-session before each search; the default keeps the real behavior, tests inject a no-op so their fakes never spawn anything real. */
 		rewarm?: (cwd: string) => void;
-		/** Runs the refresh awaited before every search; injected in tests. */
+		/** Runs the index commands a search waits for — the on-demand init of a workspace without
+	 * an index and the refresh before every search; injected in tests. */
 		syncRun?: SearchSyncInput["run"];
 		/** Runs every git interrogation (workspace guard, exclude detection); injected in tests. */
 		gitRun?: GitRun;
-		/** Acquires the cross-session init lock around the explicit init operation; injected in tests. */
-		initLock?: (cwd: string) => Promise<InitLockOutcome>;
 		/** Whether the query retry path awaits its warm-up between the two daemon attempts
 		 * instead of backgrounding it; the default follows the platform (awaited on POSIX,
 		 * backgrounded on win32). Injected so tests can pin the retry policy without pinning
@@ -1739,8 +1796,8 @@ export function createCodeGraphTool(
 		 * would blind the Windows pipe probe to the endpoint it must recognize. */
 		awaitedRetryWarm?: boolean;
 		/** The directory daemon discovery reads the registry from, threaded to every registry read
-		 * this tool drives (daemon attempts, retry and lazy warm-ups, pre-query sync); undefined
-		 * keeps the daemon module's own homedir() default. */
+		 * this tool drives (daemon attempts, retry and lazy warm-ups, pre-query sync, on-demand index
+		 * bring-up); undefined keeps the daemon module's own homedir() default. */
 		registryDir?: string;
 	} = {},
 ) {
@@ -1749,11 +1806,11 @@ export function createCodeGraphTool(
 		renderShell: "self" as const,
 		label: "CodeGraph",
 		description:
-			"Initialize, search, or explore the CodeGraph index for the current Pi workspace only. This tool never accepts a project path or shell command.",
-		promptSnippet: "Initialize and query CodeGraph for the current workspace without shell access",
+			"Search or explore the CodeGraph index for the current Pi workspace only; the tool creates the index itself when the workspace has none. This tool never accepts a project path or shell command.",
+		promptSnippet: "Query and explore CodeGraph for the current workspace without shell access",
 		promptGuidelines: [
-			"Use operation init before querying when the current workspace has no .codegraph index.",
-			"Use query for symbol search and explore for source plus call paths. Do not use this tool to run arbitrary commands or target another directory.",
+			"Use the codegraph tool with operation query for symbol search and operation explore for source plus call paths. Do not use codegraph to run arbitrary commands or target another directory.",
+			"The codegraph tool creates the index itself when the workspace has none: query and explore bring the index up before they search. Never run codegraph init or codegraph index from bash while an index exists.",
 		],
 		parameters: CODEGRAPH_TOOL_PARAMETERS,
 		executionMode: "sequential" as const,
@@ -1766,24 +1823,6 @@ export function createCodeGraphTool(
 		): Promise<CodeGraphToolResult> {
 			const cwd = resolveWorkspaceCwd(ctx.cwd, gitRun);
 			assertSafeIndexDirectory(cwd);
-			const args = commandArguments(parameters, cwd);
-			// One shaped success result: every success path truncates its output, applies the same
-			// local-exclude handling, and shares the no-output line (excludeAlways: init just built
-			// the index, so its exclude is not gated on indexExists).
-			const finish = (output: string, extra: { viaDaemon?: boolean; excludeAlways?: boolean; syncTriggered?: boolean } = {}): CodeGraphToolResult => {
-				const localExclude = extra.excludeAlways || indexExists(cwd) ? excludeIndexLocally(cwd, gitRun) : undefined;
-				return {
-					content: [{ type: "text" as const, text: withLocalExcludeNote(output || "CodeGraph completed without output.", localExclude) }],
-					details: {
-						operation: parameters.operation,
-						cwd,
-						args,
-						...(extra.viaDaemon !== undefined ? { viaDaemon: extra.viaDaemon } : {}),
-						...(extra.syncTriggered ? { syncTriggered: true } : {}),
-						...(localExclude ? { localExclude } : {}),
-					},
-				};
-			};
 			// One shaped failure result: fallback details plus the same local-exclude handling.
 			const fail = (error: unknown, extra: { syncTriggered?: boolean; reason?: string } = {}): CodeGraphToolResult => {
 				const details = codeGraphFailureDetails(error, parameters.operation, cwd);
@@ -1794,165 +1833,170 @@ export function createCodeGraphTool(
 					details: { ...details, ...(extra.syncTriggered ? { syncTriggered: true } : {}) },
 				};
 			};
+			// The retired operation reaches execute only from a caller that ignores the schema: it
+			// runs nothing — neither an index command nor a search — and gets the explanation.
+			if ((parameters as { operation?: unknown }).operation === RETIRED_INIT_OPERATION) {
+				return fail(new Error(RETIRED_INIT_REASON), { reason: RETIRED_INIT_REASON });
+			}
+			const args = commandArguments(parameters, cwd);
+			// One shaped success result: every success path truncates its output, applies the same
+			// local-exclude handling, and shares the no-output line.
+			const finish = (output: string, extra: { viaDaemon?: boolean; indexCreated?: true; syncTriggered?: boolean } = {}): CodeGraphToolResult => {
+				const localExclude = indexExists(cwd) ? excludeIndexLocally(cwd, gitRun) : undefined;
+				return {
+					content: [{ type: "text" as const, text: withLocalExcludeNote(output || "CodeGraph completed without output.", localExclude) }],
+					details: {
+						operation: parameters.operation,
+						cwd,
+						args,
+						...(extra.viaDaemon !== undefined ? { viaDaemon: extra.viaDaemon } : {}),
+						...(extra.syncTriggered ? { syncTriggered: true } : {}),
+						...(extra.indexCreated ? { indexCreated: true } : {}),
+						...(localExclude ? { localExclude } : {}),
+					},
+				};
+			};
 			// MCP-only query path: query and explore always go through the daemon socket (roughly 75 ms
 			// local against ~590 ms, 0.5-2 s on a network share against 2.5-6 s for a CLI process),
 			// so a search never spawns a CLI process of its own.
-			if (parameters.operation !== CODEGRAPH_OPERATION.INIT) {
-				// A caller that already cancelled returns before any search stage runs: the re-warm, the
-				// background sync, and the first daemon attempt would all be work for an answer nobody
-				// waits for, and raceWithAbort cannot observe an abort that already happened.
-				if (signal?.aborted) return fail(signal.reason ?? new Error("The operation was aborted"));
-				// Lazy re-warm: if the project's daemon died mid-session, warm it in the background so the
-				// next query is fast again. Never blocks this call. Routed through the injected adapter so
-				// tests supplying the other query seams never reach the real daemon spawn.
-				rewarm(cwd);
-				// Every search awaits its index refresh first — the freshest data, then the query —
-				// bounded by the sync timeout, skipped only for children and unindexed workspaces.
-				// One indexExists per query serves the sync gate and the result paths below; a daemon
-				// that answers ok confirms the same fact.
-				const indexed = indexExists(cwd);
-				const syncTriggered = (await raceWithAbort(signal, awaitSearchSync(cwd, ctx, syncRun, { indexed, registryDir }))) ?? false;
+			// A caller that already cancelled returns before any search stage runs: the on-demand
+			// index bring-up, the re-warm, the background sync, and the first daemon attempt would
+			// all be work for an answer nobody waits for, and raceWithAbort cannot observe an
+			// abort that already happened.
+			if (signal?.aborted) return fail(signal.reason ?? new Error("The operation was aborted"));
+			// A workspace without an index gets one before anything else, through the runtime's
+			// seed-or-init path — but only where that path initializes: a workspace without a
+			// project marker, an unknown index state, or a linked .codegraph is left exactly as it
+			// is, and the search proceeds as it always did without an index.
+			const state = indexStateRead(cwd);
+			let indexCreated: true | undefined;
+			if (state !== "present") {
+				// A subagent child (CHILD_ENV) never starts an index operation of its own: index
+				// creation is parent-session-owned, so the search refuses here without ever
+				// reaching the readiness pass.
+				if (process.env[CHILD_ENV] === "1") {
+					return fail(new Error(CHILD_INIT_REFUSAL), { reason: CHILD_INIT_REFUSAL });
+				}
+				if (planIndexAction(cwd, state, isWorkspaceProjectRoot) === "init") {
+					const broughtUp = await raceWithAbort(signal, bringIndexUp(cwd, registryDir, syncRun));
+					// A cancellation that landed during the bring-up ends the search here: the wait
+					// on the pass is abandoned, never the pass itself — it keeps creating the index
+					// for the searches that follow.
+					if (broughtUp === undefined) return fail(signal?.reason ?? new Error("The operation was aborted"));
+					// A failed creation is reported instead of searched, even where the failed run
+					// left a database behind: a partial index is never searched as if complete. A
+					// pass that turned into a sync (an index appeared meanwhile) keeps a failed
+					// sync's existing meaning — it never blocked a search.
+					if (!broughtUp.result.ok && broughtUp.result.action !== "sync") {
+						const reason = `CodeGraph could not create the index before searching: ${indexBringUpFailure(cwd, broughtUp)}`;
+						return fail(new Error(reason), { reason });
+					}
+					if (indexExists(cwd)) indexCreated = true;
+				}
+			}
+			// Lazy re-warm: if the project's daemon died mid-session, warm it in the background so the
+			// next query is fast again. Never blocks this call. Routed through the injected adapter so
+			// tests supplying the other query seams never reach the real daemon spawn.
+			rewarm(cwd);
+			// Every search awaits its index refresh first — the freshest data, then the query —
+			// bounded by the sync timeout, skipped only for children and unindexed workspaces.
+			// One indexExists per query serves the sync gate and the result paths below; a daemon
+			// that answers ok confirms the same fact.
+			const indexed = indexExists(cwd);
+			const syncTriggered = (await raceWithAbort(signal, awaitSearchSync(cwd, ctx, syncRun, { indexed, registryDir }))) ?? false;
 
-				// A cancellation that landed during the sync wait ends the search here: raceWithAbort
-				// abandons only the WAIT, so evaluating the attempt below would still open a socket and
-				// run a daemon query whose answer nobody waits for. The shared refresh keeps running
-				// for the callers still awaiting it.
-				if (signal?.aborted) return fail(signal.reason ?? new Error("The operation was aborted"), { syncTriggered });
-				const attempt = () => daemonExplore(cwd, parameters, Math.min(queryTimeoutMs, daemonAttemptTimeoutMs), registryDir);
-				let viaDaemon: DaemonCallResult | undefined;
-				if (Date.now() >= (daemonSkipUntil.get(cwd) ?? 0)) {
-					viaDaemon = await raceWithAbort(signal, attempt()) ?? undefined;
-					// A retry stage is entered only while the caller still wants the answer: Node emits
-					// abort once, so a listener registered on an already-aborted signal never fires, and the
-					// warm-up could otherwise consume its whole budget after the cancellation.
-					if (viaDaemon?.status !== "ok" && !signal?.aborted) {
-						// The retry policy — awaited raced warm or backgrounded warm — is injected separately
-						// from the platform so tests can pin it without changing what daemon discovery reads.
-						const awaitedWarm = awaitedRetryWarm ?? process.platform !== "win32";
-						if (!awaitedWarm) {
-							// A daemon-death query must never stack attempt → warm (up to 120 s) → attempt → CLI
-							// (S9): the warm-up runs in the background — the default warm seam passes
-							// background=true, so it never keeps this process alive — and this query
-							// falls through to the CLI at once, with no second daemon attempt even after a fast
-							// warm failure. The DAEMON_SKIP_MS bypass below still spans the warm-up, so a
-							// background warm that revives the daemon is picked up at the next window.
-							void warm(cwd, WARMUP_TIMEOUT_MS).catch(() => { /* best effort */ });
-						} else {
-							// Best-effort warm-up between the two attempts: a daemon that was never started gets one.
-														// The warm carries the full session-start budget — a cold daemon on a slow share can outlive
-							// the attempt budget and would be killed mid-handshake at 30 s — while the query still waits
-							// no longer than before: a fast warm wins the race, and a slow one keeps running unref'ed
-							// for the next window to adopt the daemon it leaves behind.
-							await raceWithAbort(signal, Promise.race([
-								warm(cwd, WARMUP_TIMEOUT_MS).catch(() => { /* best effort */ }),
-								new Promise<void>((resolveDelay) => {
-									const delayTimer = setTimeout(resolveDelay, daemonAttemptTimeoutMs);
-									delayTimer.unref?.();
-								}),
-							]));
-							if (!signal?.aborted) viaDaemon = await raceWithAbort(signal, attempt()) ?? undefined;
-						}
-					}
-					if (viaDaemon?.status === "timeout" || viaDaemon?.status === "unavailable") {
-						// The post-warm attempt still cannot serve — wedged (timeout) or refusing (unavailable,
-						// e.g. no project loaded): the CLI answers until the next turn instead of re-paying
-						// attempt+warm+attempt on every query. A search that started before session start can
-						// publish its failure after the startup wedge was recorded; the startup verdict then
-						// keeps its own deadline and marker instead of being demoted to a prompt-scoped
-						// failure the next prompt boundary would clear — but only while that deadline still
-						// runs: an expired startup entry must not block the fresh bypass this failure earns,
-						// or every later search of the prompt re-runs the attempt chain the bypass skips.
-						if (!(startupDaemonSkip.has(cwd) && (daemonSkipUntil.get(cwd) ?? 0) > Date.now())) {
-							daemonSkipUntil.set(cwd, Date.now() + DAEMON_SKIP_MS);
-							// Fresh query evidence supersedes a startup verdict: this entry is prompt-scoped.
-							startupDaemonSkip.delete(cwd);
-						}
+			// A cancellation that landed during the sync wait ends the search here: raceWithAbort
+			// abandons only the WAIT, so evaluating the attempt below would still open a socket and
+			// run a daemon query whose answer nobody waits for. The shared refresh keeps running
+			// for the callers still awaiting it.
+			if (signal?.aborted) return fail(signal.reason ?? new Error("The operation was aborted"), { syncTriggered });
+			const attempt = () => daemonExplore(cwd, parameters, Math.min(queryTimeoutMs, daemonAttemptTimeoutMs), registryDir);
+			let viaDaemon: DaemonCallResult | undefined;
+			if (Date.now() >= (daemonSkipUntil.get(cwd) ?? 0)) {
+				viaDaemon = await raceWithAbort(signal, attempt()) ?? undefined;
+				// A retry stage is entered only while the caller still wants the answer: Node emits
+				// abort once, so a listener registered on an already-aborted signal never fires, and the
+				// warm-up could otherwise consume its whole budget after the cancellation.
+				if (viaDaemon?.status !== "ok" && !signal?.aborted) {
+					// The retry policy — awaited raced warm or backgrounded warm — is injected separately
+					// from the platform so tests can pin it without changing what daemon discovery reads.
+					const awaitedWarm = awaitedRetryWarm ?? process.platform !== "win32";
+					if (!awaitedWarm) {
+						// A daemon-death query must never stack attempt → warm (up to 120 s) → attempt → CLI
+						// (S9): the warm-up runs in the background — the default warm seam passes
+						// background=true, so it never keeps this process alive — and this query
+						// falls through to the CLI at once, with no second daemon attempt even after a fast
+						// warm failure. The DAEMON_SKIP_MS bypass below still spans the warm-up, so a
+						// background warm that revives the daemon is picked up at the next window.
+						void warm(cwd, WARMUP_TIMEOUT_MS).catch(() => { /* best effort */ });
+					} else {
+						// Best-effort warm-up between the two attempts: a daemon that was never started gets one.
+						// The warm carries the full session-start budget — a cold daemon on a slow share can outlive
+						// the attempt budget and would be killed mid-handshake at 30 s — while the query still waits
+						// no longer than before: a fast warm wins the race, and a slow one keeps running unref'ed
+						// for the next window to adopt the daemon it leaves behind.
+						await raceWithAbort(signal, Promise.race([
+							warm(cwd, WARMUP_TIMEOUT_MS).catch(() => { /* best effort */ }),
+							new Promise<void>((resolveDelay) => {
+								const delayTimer = setTimeout(resolveDelay, daemonAttemptTimeoutMs);
+								delayTimer.unref?.();
+							}),
+						]));
+						if (!signal?.aborted) viaDaemon = await raceWithAbort(signal, attempt()) ?? undefined;
 					}
 				}
-				if (viaDaemon?.status === "ok") return finish(truncateOutput(viaDaemon.text), { viaDaemon: true, syncTriggered });
-				// Still no daemon: the search still runs — one CLI process as the last resort. The daemon
-				// stays the only path while it answers; when it cannot serve (never started, died, hung, or
-				// has no project loaded), a slower correct answer beats the read/grep/find dead end.
-				// The CLI fallback carries the same query budget as the daemon attempts (#1901): a hung
-				// CLI process must not block the turn until the user aborts; init below stays signal-only.
-				// A caller that already cancelled exits here instead: the fallback's fresh controller
-				// must never buy the search another full budget past the cancellation.
-				if (signal?.aborted) return fail(signal.reason ?? new Error("The operation was aborted"), { syncTriggered });
-				try {
-					const result = await (async () => {
-						const cliController = new AbortController();
-						// The controller starts from the caller's current abort state, so a cancellation that
-						// races past the exit above can never leave it uncancelled.
-						if (signal?.aborted) cliController.abort();
-						const onCallerAbort = () => cliController.abort();
-						signal?.addEventListener("abort", onCallerAbort, { once: true });
-						let cliTimer: ReturnType<typeof setTimeout> | undefined;
-						try {
-							return await Promise.race([
-								runner(args, { cwd, signal: cliController.signal, maxBuffer: PROCESS_MAX_BUFFER }),
-								new Promise<never>((_, reject) => {
-									cliTimer = setTimeout(() => {
-										cliController.abort();
-										reject(new Error(`CodeGraph CLI timed out after ${queryTimeoutMs} ms.`));
-									}, queryTimeoutMs);
-								}),
-							]);
-						} finally {
-							clearTimeout(cliTimer);
-							signal?.removeEventListener("abort", onCallerAbort);
-						}
-					})();
-					return finish(truncateOutput([result.stdout, result.stderr].filter(Boolean).join("\n")), { viaDaemon: false, syncTriggered });
-				} catch (error: unknown) {
-					return fail(error, { syncTriggered });
+				if (viaDaemon?.status === "timeout" || viaDaemon?.status === "unavailable") {
+					// The post-warm attempt still cannot serve — wedged (timeout) or refusing (unavailable,
+					// e.g. no project loaded): the CLI answers until the next turn instead of re-paying
+					// attempt+warm+attempt on every query. A search that started before session start can
+					// publish its failure after the startup wedge was recorded; the startup verdict then
+					// keeps its own deadline and marker instead of being demoted to a prompt-scoped
+					// failure the next prompt boundary would clear — but only while that deadline still
+					// runs: an expired startup entry must not block the fresh bypass this failure earns,
+					// or every later search of the prompt re-runs the attempt chain the bypass skips.
+					if (!(startupDaemonSkip.has(cwd) && (daemonSkipUntil.get(cwd) ?? 0) > Date.now())) {
+						daemonSkipUntil.set(cwd, Date.now() + DAEMON_SKIP_MS);
+						// Fresh query evidence supersedes a startup verdict: this entry is prompt-scoped.
+						startupDaemonSkip.delete(cwd);
+					}
 				}
 			}
-			// A subagent child (CHILD_ENV) never starts an index operation of its own: index creation is
-			// parent-session-owned, so init refuses here without ever invoking the CLI runner.
-			if (process.env[CHILD_ENV] === "1") {
-				return fail(new Error(CHILD_INIT_REFUSAL), { reason: CHILD_INIT_REFUSAL });
-			}
-			// init keeps its CLI path: it is the legitimately slow first index, bounded only by the user's signal.
-			// The same guard the bash path enforces: an existing index is refreshed with sync, never
-			// rebuilt from the tool without the explicit override — a rebuild kills the daemon every
-			// session shares.
-			if (indexExists(cwd) && process.env.GENTLE_CODEGRAPH_ALLOW_INDEX !== "1") {
-				return fail(new Error(CODEGRAPH_INDEX_BLOCK_REASON), { reason: CODEGRAPH_INDEX_BLOCK_REASON });
-			}
-			// The same cross-session init lock session-start readiness and worktree seeding hold: an
-			// explicit init never writes the same .codegraph target while another session's init or
-			// seed is still publishing into it. A lock that stays held, or an index that appeared
-			// while the lock was waited on, is reported to the caller instead of bypassing the lock.
-			const lock = await initLock(cwd);
-			if (lock.outcome !== "acquired") {
-				const reason = lock.outcome === "present"
-					? CODEGRAPH_INDEX_BLOCK_REASON
-					: "CodeGraph: the init lock for this workspace is held by another session, so this init cannot run concurrently with it.";
-				return fail(new Error(reason), { reason });
-			}
+			if (viaDaemon?.status === "ok") return finish(truncateOutput(viaDaemon.text), { viaDaemon: true, syncTriggered, indexCreated });
+			// Still no daemon: the search still runs — one CLI process as the last resort. The daemon
+			// stays the only path while it answers; when it cannot serve (never started, died, hung, or
+			// has no project loaded), a slower correct answer beats the read/grep/find dead end.
+			// The CLI fallback carries the same query budget as the daemon attempts (#1901): a hung
+			// CLI process must not block the turn until the user aborts.
+			// A caller that already cancelled exits here instead: the fallback's fresh controller
+			// must never buy the search another full budget past the cancellation.
+			if (signal?.aborted) return fail(signal.reason ?? new Error("The operation was aborted"), { syncTriggered });
 			try {
-				// Re-checked under the acquired lease: `.codegraph` may have become a link to
-				// another checkout's index while this init waited — the same identity check the
-				// entry ran, independent of the override, which authorizes rebuilding THIS
-				// target, never an initialization redirected through a link.
-				assertSafeIndexDirectory(cwd);
-				// Re-checked under the acquired lock: the other initializer may have finished AND
-				// released while this call waited, so acquisition succeeds with the database already
-				// in place — the free-lease branch is not a completion proof. Rebuilding here would
-				// kill the shared daemon that finished init just serves, so the holder stands down.
-				// "absent" is the only state this init still serves: "present" and "unknown" both stand
-				// down — an unreadable .codegraph is never rebuilt on a guess — and the override stays
-				// the one deliberate path through.
-				if (indexStateRead(cwd) !== "absent" && process.env.GENTLE_CODEGRAPH_ALLOW_INDEX !== "1") {
-					return fail(new Error(CODEGRAPH_INDEX_BLOCK_REASON), { reason: CODEGRAPH_INDEX_BLOCK_REASON });
-				}
-				const result = await runner(args, { cwd, signal, maxBuffer: PROCESS_MAX_BUFFER, onSpawn: (pid, proxy) => lock.adopt(pid, proxy) });
-				return finish(truncateOutput([result.stdout, result.stderr].filter(Boolean).join("\n")), { excludeAlways: true });
+				const result = await (async () => {
+					const cliController = new AbortController();
+					// The controller starts from the caller's current abort state, so a cancellation that
+					// races past the exit above can never leave it uncancelled.
+					if (signal?.aborted) cliController.abort();
+					const onCallerAbort = () => cliController.abort();
+					signal?.addEventListener("abort", onCallerAbort, { once: true });
+					let cliTimer: ReturnType<typeof setTimeout> | undefined;
+					try {
+						return await Promise.race([
+							runner(args, { cwd, signal: cliController.signal, maxBuffer: PROCESS_MAX_BUFFER }),
+							new Promise<never>((_, reject) => {
+								cliTimer = setTimeout(() => {
+									cliController.abort();
+									reject(new Error(`CodeGraph CLI timed out after ${queryTimeoutMs} ms.`));
+								}, queryTimeoutMs);
+							}),
+						]);
+					} finally {
+						clearTimeout(cliTimer);
+						signal?.removeEventListener("abort", onCallerAbort);
+					}
+				})();
+				return finish(truncateOutput([result.stdout, result.stderr].filter(Boolean).join("\n")), { viaDaemon: false, syncTriggered, indexCreated });
 			} catch (error: unknown) {
-				// A failed init can still leave a partial index behind.
-				return fail(error);
-			} finally {
-				lock.release();
+				return fail(error, { syncTriggered });
 			}
 		},
 	};
@@ -1982,13 +2026,15 @@ export function armExposureEnsureForTest(io: EnsureExposureIo | undefined): void
 	exposureEnsured = false;
 }
 
-/** Readiness checks the session-start wiring passes to prepareReadiness: undefined means the
- * real install and update checks. A test seam so startup fixtures never run real package
- * operations or registry probes; production never arms it. */
+/** Readiness checks the two prepareReadiness callers in this file pass to the pass — the
+ * session-start wiring and a search's on-demand index bring-up: undefined means the real
+ * install and update checks. A test seam so fixtures never run real package operations or
+ * registry probes; production never arms it. */
 let readinessChecks: { installCheck?: () => Promise<InstallOutcome>; updateCheck?: () => Promise<CodegraphUpdateCheck> } | undefined;
 
-/** Test seam for the session-start readiness checks: arms the install and update checks the
- * next session starts run with and returns the restore. Exercised only by the test suite. */
+/** Test seam for the readiness checks: arms the install and update checks the next readiness
+ * pass — a session start's or a search's on-demand one — runs with, and returns the restore.
+ * Exercised only by the test suite. */
 export function armReadinessChecksForTest(checks: typeof readinessChecks): () => void {
 	const previous = readinessChecks;
 	readinessChecks = checks;
