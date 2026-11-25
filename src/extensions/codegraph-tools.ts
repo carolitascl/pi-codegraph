@@ -1456,7 +1456,7 @@ export const SYNC_FRESH_WINDOW_MS = 60_000;
  * settled without failure, and when — bound to the generation of the index that sync served,
  * the `.codegraph` directory's filesystem identity: a sync writes inside that directory, but a
  * rebuild replaces it wholesale, and freshness paid against one generation must never serve a
- * different one. Still not reset at a prompt boundary — the index does not go stale there.
+ * different one. Reset at every prompt boundary by clearSearchWindow, so the first search of each user prompt syncs.
  * Win32 only (S4/S11).
  */
 const syncFreshAt = new Map<string, { at: number; generation: string }>();
@@ -1481,11 +1481,14 @@ function indexGeneration(cwd: string): string | undefined {
  */
 const searchSyncOutcome = new Map<string, Promise<void>>();
 
-/** A new user prompt starts a new search window: git, the local exclusion, and the daemon are re-asked once. The index refreshes before every search on POSIX; on win32 a settled sync keeps the root fresh for SYNC_FRESH_WINDOW_MS — a time-based window a prompt boundary does not reset (S11). */
+/** A new user prompt starts a new search window: git, the local exclusion, the daemon, and the win32 sync freshness are re-asked once. The index refreshes before every search on POSIX; on win32 a settled sync keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
 export function clearSearchWindow(): void {
 	workspaceVerified.clear();
 	excludeApplied.clear();
 	excludePresent.clear();
+	// The first search of every user prompt refreshes, even inside the time window: the next
+	// prompt's request is never served by the previous prompt's freshness.
+	syncFreshAt.clear();
 	// A new prompt resets only the prompt-scoped query failures: a wedge the session START
 	// detected keeps its bypass until the verdict's own 60-second expiry, so the first
 	// search still honors the "queries use the CLI fallback for now" the user was told.
@@ -2013,8 +2016,9 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 	// the resolved @earendil-works/pi-coding-agent package: before_agent_start is emitted once
 	// per run start (a submitted prompt, RPC prompt, or sendUserMessage — plus an idle custom
 	// message with triggerTurn), while retries, queued continuations, and compaction inside
-	// that run continue through agent.continue() without re-emitting it. The index refresh no
-	// longer resets here: every search awaits its own refresh now.
+	// that run continue through agent.continue() without re-emitting it. Every search awaits its own
+	// refresh; on win32 the prompt boundary also ends the freshness window, so the first search of
+	// each prompt refreshes.
 	pi.on?.("before_agent_start", () => clearSearchWindow());
 	// `codegraph index`/`codegraph init` from bash rebuilds the index from scratch and kills the
 	// daemon every session shares (a full rebuild once took the daemon down), while the runtime

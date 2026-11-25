@@ -1178,6 +1178,35 @@ test("win32: searches inside the sync freshness window pay one sync; an expired 
 	assert.equal((third.details as { syncTriggered?: boolean }).syncTriggered, true, "the expired window refreshes again");
 	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]]);
 });
+
+test("win32: a new user prompt ends the freshness window, so the first search of the next prompt syncs again", async (t) => {
+	withoutChildEnv(t);
+	withPlatform(t, "win32");
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const calls: string[][] = [];
+	const syncRun = async (args: readonly string[]): Promise<boolean> => {
+		calls.push([...args]);
+		return true;
+	};
+	const tool = createCodeGraphTool(async () => ({ stdout: "cli", stderr: "" }), {
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		syncRun,
+	});
+	const ctx = { cwd } as ExtensionContext;
+
+	const first = await tool.execute("test", { operation: "query", query: "one" }, undefined, undefined, ctx);
+	assert.equal((first.details as { syncTriggered?: boolean }).syncTriggered, true, "the first search of a prompt refreshes");
+	const second = await tool.execute("test", { operation: "query", query: "two" }, undefined, undefined, ctx);
+	assert.equal((second.details as { syncTriggered?: boolean }).syncTriggered, undefined, "a later search of the same prompt stays inside the window");
+
+	clearSearchWindow();
+	const next = await tool.execute("test", { operation: "query", query: "three" }, undefined, undefined, ctx);
+	assert.equal((next.details as { syncTriggered?: boolean }).syncTriggered, true, "the first search of the next prompt refreshes again");
+	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]], "one sync per prompt boundary, not one per search");
+});
+
 test("win32: an index replaced inside the freshness window is refreshed again, not served by the old generation", async (t) => {
 	withoutChildEnv(t);
 	withPlatform(t, "win32");
