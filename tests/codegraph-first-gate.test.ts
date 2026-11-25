@@ -10,6 +10,26 @@ import codegraphFirstGate from "../src/extensions/codegraph-first-gate.ts";
 const BLOCK_REASON =
 	"codegraph-first gate: persistent-memory reads come after codegraph (AGENTS.md Memory ordering): a read is blocked while a codegraph query or explore is in flight, when the same turn's tool batch also lists one or a not-yet-credited workspace search, and, once the prompt has searched the workspace, until a query or explore finalizes in the same user prompt. Call codegraph first - a failed or unavailable attempt also counts - then retry this memory read; a memory-only prompt is never gated.";
 
+/** The exact reason the search-tool gate blocks a workspace search with. */
+const SEARCH_BLOCK_REASON =
+	"codegraph-first gate: workspace searches come after codegraph (AGENTS.md Search-tool gate): a grep or find tool call, or a bash command running rg, grep, fd, find, ag or ack, is blocked until a codegraph query or explore is credited in this user prompt. Call the codegraph tool with operation query or explore for the current workspace first - a failed or unavailable attempt also counts - then retry this search.";
+
+/** One grep tool call as the tool_call event delivers it: the representative gated search. */
+const GREP_CALL: Record<string, unknown> = { toolName: "grep", toolCallId: "s1", input: { pattern: "symbol" } };
+
+/** Every search the search-tool gate refuses, as the tool_call events Pi delivers them: the grep
+ * and find tools, and a bash command running each search tool in command position. */
+const GATED_SEARCH_CALLS: Array<[string, Record<string, unknown>]> = [
+	["a grep tool call", GREP_CALL],
+	["a find tool call", { toolName: "find", toolCallId: "s2", input: { pattern: "*.ts" } }],
+	["a bash rg command", { toolName: "bash", toolCallId: "s3", input: { command: "rg -n lease lib" } }],
+	["a bash grep command", { toolName: "bash", toolCallId: "s4", input: { command: "grep -rn lease src" } }],
+	["a bash fd command", { toolName: "bash", toolCallId: "s5", input: { command: "fd codegraph-first-gate" } }],
+	["a bash find command", { toolName: "bash", toolCallId: "s6", input: { command: "find lib -name gate.ts" } }],
+	["a bash ag command", { toolName: "bash", toolCallId: "s7", input: { command: "ag lease extensions" } }],
+	["a bash ack command", { toolName: "bash", toolCallId: "s8", input: { command: "ack lease extensions" } }],
+];
+
 type Handler = (event: unknown, ctx?: unknown) => unknown;
 
 /** One workspace the installed gate fires in: with `indexed`, a .codegraph/codegraph.db exists. */
@@ -258,6 +278,119 @@ test("(h) non-memory tools are never blocked by the gate", (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	assert.equal(fire(handlers, "tool_call", { toolName: "read" }), undefined);
+});
+
+test("(bk) the search-tool gate: a grep, find, or bash rg/grep/fd/find/ag/ack call is blocked until a codegraph query or explore credits the prompt", (t) => {
+	for (const [label, call] of GATED_SEARCH_CALLS) {
+		const handlers = installGate(t);
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		assert.deepEqual(
+			fire(handlers, "tool_call", call),
+			{ block: true, reason: SEARCH_BLOCK_REASON },
+			`${label}: a fresh prompt has no codegraph credit, so the search is refused at admission`,
+		);
+		// A query still in flight has not credited the prompt, so a search issued beside it is
+		// refused until the query finalizes: Pi admits a batch before any of its calls runs.
+		fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
+		assert.deepEqual(
+			fire(handlers, "tool_call", call),
+			{ block: true, reason: SEARCH_BLOCK_REASON },
+			`${label}: a query in flight has not credited the prompt yet`,
+		);
+		fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
+		fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t1" });
+		assert.equal(fire(handlers, "tool_call", call), undefined, `${label}: a credited prompt admits the search`);
+	}
+
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	// A failed explore credits like a query: a failed attempt counts, so the gate cannot deadlock.
+	fire(handlers, "tool_execution_start", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "t2", args: { query: "flow" } });
+	fire(handlers, "tool_result", { toolCallId: "t2", isError: true });
+	fire(handlers, "tool_execution_end", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "t2" });
+	assert.equal(fire(handlers, "tool_call", GREP_CALL), undefined, "a failed explore credits the prompt for searches like any finalized attempt");
+	// Credit expires with every user prompt, exactly as it does for memory reads.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	assert.deepEqual(
+		fire(handlers, "tool_call", GREP_CALL),
+		{ block: true, reason: SEARCH_BLOCK_REASON },
+		"a new user prompt has no credit again, so the search waits for codegraph",
+	);
+	// A call whose input the guard cannot read fails open: it passes, and it never throws.
+	const explosiveInput = { command: "rg -n lease lib" };
+	Object.defineProperty(explosiveInput, "command", {
+		get() {
+			throw new Error("the guard must read input.command inside its try/catch");
+		},
+	});
+	const unreadable = { toolName: "bash", toolCallId: "x1", input: explosiveInput };
+	assert.doesNotThrow(() => fire(handlers, "tool_call", unreadable));
+	assert.equal(fire(handlers, "tool_call", unreadable), undefined, "an unreadable command fails open: the guard never breaks the call");
+});
+
+test("(bl) ls is not blocked by the search-tool gate: a directory listing only arms the search activity", (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	// The same uncredited fresh prompt refuses every gated search above: ls passes because it
+	// lists a directory rather than searching, so the assertion can fail only if ls is gated.
+	assert.equal(fire(handlers, "tool_call", { toolName: "ls", toolCallId: "l1", input: { path: "lib" } }), undefined, "an uncredited prompt still admits ls");
+	// Its confirmed result keeps arming the memory gate exactly as before.
+	fire(handlers, "tool_execution_start", { toolName: "ls", toolCallId: "l1", args: { path: "lib" } });
+	fire(handlers, "tool_result", { toolCallId: "l1" });
+	assert.deepEqual(
+		fire(handlers, "tool_call", { toolName: "mem_search" }),
+		{ block: true, reason: BLOCK_REASON },
+		"the ls result still arms the memory gate until codegraph credits the prompt",
+	);
+});
+
+test("(bm) the search-tool gate is scoped like the memory gate: without an index it never blocks, and the override wins both ways", (t) => {
+	const handlers = installGate(t, false);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	// No index means no gate: the uncredited prompt that refuses every search in an indexed
+	// workspace admits them all here, so the assertions can pass only through the no-index bypass.
+	for (const [label, call] of GATED_SEARCH_CALLS) {
+		assert.equal(fire(handlers, "tool_call", call), undefined, `${label}: no index means no search gate`);
+	}
+	// GENTLE_CODEGRAPH_MEMORY_GATE=1 forces the gate on without an index, and =0 turns it off
+	// with one: the search gate applies exactly where the memory gate does.
+	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "1";
+	assert.deepEqual(fire(handlers, "tool_call", GREP_CALL), { block: true, reason: SEARCH_BLOCK_REASON }, "=1 forces the search gate on even where no index exists");
+	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
+	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t1" });
+	assert.equal(fire(handlers, "tool_call", GREP_CALL), undefined, "the forced gate still credits a finalized query");
+
+	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "0";
+	fireCtx = { cwd: gateWorkspace(t, true) };
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	assert.equal(fire(handlers, "tool_call", GREP_CALL), undefined, "=0 turns the search gate off even where an index exists");
+});
+
+test("(bn) the memory gate is unchanged under the same conditions: a searched prompt still blocks mem_context with its own reason until credit", (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	// The uncredited fresh prompt that refuses a search admits a memory read: a memory-only
+	// prompt is never gated, and the search-tool gate never touches memory reads.
+	assert.equal(fire(handlers, "tool_call", { toolName: "mem_context" }), undefined, "a memory-only fresh prompt is not gated");
+	// Once a search has run, each gate refuses its own calls with its own reason.
+	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bn-arm", args: { pattern: "symbol" } });
+	fire(handlers, "tool_result", { toolCallId: "bn-arm" });
+	assert.deepEqual(
+		fire(handlers, "tool_call", { toolName: "mem_context" }),
+		{ block: true, reason: BLOCK_REASON },
+		"the searched prompt blocks the memory read with the reason of the memory gate",
+	);
+	assert.deepEqual(
+		fire(handlers, "tool_call", GREP_CALL),
+		{ block: true, reason: SEARCH_BLOCK_REASON },
+		"the same prompt refuses a further search with the reason of the search gate",
+	);
+	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
+	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t1" });
+	assert.equal(fire(handlers, "tool_call", { toolName: "mem_context" }), undefined, "one credited query lifts the memory gate");
+	assert.equal(fire(handlers, "tool_call", GREP_CALL), undefined, "and the search gate with it");
 });
 
 test("(i) a hostile event payload never throws: the guards return undefined", (t) => {

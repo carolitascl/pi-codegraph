@@ -13,6 +13,10 @@ const MEMORY_READ_TOOLS = new Set(["mem_context", "mem_search", "mem_get_observa
 const BLOCK_REASON =
 	"codegraph-first gate: persistent-memory reads come after codegraph (AGENTS.md Memory ordering): a read is blocked while a codegraph query or explore is in flight, when the same turn's tool batch also lists one or a not-yet-credited workspace search, and, once the prompt has searched the workspace, until a query or explore finalizes in the same user prompt. Call codegraph first - a failed or unavailable attempt also counts - then retry this memory read; a memory-only prompt is never gated.";
 
+/** The exact reason the search-tool gate blocks a workspace search with. */
+const SEARCH_BLOCK_REASON =
+	"codegraph-first gate: workspace searches come after codegraph (AGENTS.md Search-tool gate): a grep or find tool call, or a bash command running rg, grep, fd, find, ag or ack, is blocked until a codegraph query or explore is credited in this user prompt. Call the codegraph tool with operation query or explore for the current workspace first - a failed or unavailable attempt also counts - then retry this search.";
+
 /** The environment override for the gate's workspace scoping: "1" forces it on, "0" off. */
 const MEMORY_GATE_OVERRIDE = "GENTLE_CODEGRAPH_MEMORY_GATE";
 
@@ -642,13 +646,13 @@ function bashRunsSearchCommand(command: string): { runs: boolean; leading: boole
 }
 
 /**
- * Whether the Memory ordering gate applies to the workspace a memory read runs in: only a
+ * Whether the codegraph-first gate applies to the workspace a gated call runs in: only a
  * workspace that actually has a codegraph index pays the rule, so an unindexed project's memory
  * reads pass with zero graph involvement — the presence probe is a filesystem stat of
  * .codegraph/codegraph.db, never a codegraph call, so machines without the CLI are never blocked
  * either. GENTLE_CODEGRAPH_MEMORY_GATE wins both ways: "1" forces the gate on without an index,
  * "0" turns it off with one; any other value defers to the index. The probe re-runs per call, so
- * an index created mid-session starts gating at the next read. Any error — or a host ctx without
+ * an index created mid-session starts gating at the next gated call. Any error — or a host ctx without
  * a cwd — fails open like every guard here: the gate can never break a tool call.
  */
 function gateApplies(cwd: unknown): boolean {
@@ -723,10 +727,16 @@ function bashAttemptEvidence(event: unknown): "completed" | "timeout" | "none" {
  * that have a codegraph index — a filesystem probe of the database file, never a CLI call —
  * with GENTLE_CODEGRAPH_MEMORY_GATE=1 forcing it on and =0 off, so an unindexed workspace's
  * memory reads pass with no graph involvement at all. The guard is total: any internal
- * error allows the call, so the gate can never break a tool call. *
- * Wired through pi's extension-directory discovery (discoverAndLoadExtensions over
- * extensions/); no manifest entry is needed — the runtime-harness EXTENSIONS list is
- * banner-test-specific, not a wiring manifest.
+ * error allows the call, so the gate can never break a tool call.
+ * The search-tool gate (AGENTS.md Search-tool gate) rides the same handler, workspace scoping,
+ * and credit: a call of the grep or find tool, or a bash command running rg, grep, fd, find, ag
+ * or ack in an executable command position, is blocked until a codegraph query or explore has
+ * finalized in the current user prompt — credit that a failed attempt also grants, that every
+ * new user prompt resets, and that an unindexed workspace never needs. A batch that lists the
+ * search beside the query is refused at admission for the same reason the memory gate refuses
+ * its reads, and ls is never blocked: a directory listing only arms the search activity.
+ * Wired by src/index.ts, this package's `pi.extensions` entry point, which registers the gate
+ * before the codegraph tool, so its handlers see each event first.
  */
 export default function codegraphFirstGate(pi: ExtensionAPI): void {
 	// Credit lives in this activation only and expires with every user prompt.
@@ -789,15 +799,21 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 		return name === "bash" && typeof command === "string" && analyzeCliQuery(command).runsCodegraph;
 	};
 
-	/** Whether one assistant tool-call block is a workspace search: a grep, find or ls tool
-	 * call, or a bash command running a search tool in an executable command position — the
-	 * same shared check whose post-execution result arms the gate, read here from the batch
-	 * before Pi runs any of its calls. */
-	const isWorkspaceSearchCall = (name: unknown, args: unknown): boolean => {
-		if (name === "grep" || name === "find" || name === "ls") return true;
+	/** Whether one assistant tool-call block is a search the search-tool gate refuses before
+	 * credit: a grep or find tool call, or a bash command running a search tool in an executable
+	 * command position — the same shared check whose post-execution result arms the memory
+	 * gate, read at admission from the call's own input and here from the batch, before Pi runs
+	 * any of its calls. */
+	const isGatedSearchCall = (name: unknown, args: unknown): boolean => {
+		if (name === "grep" || name === "find") return true;
 		const command = (args as { command?: unknown } | undefined | null)?.command;
 		return name === "bash" && typeof command === "string" && bashRunsSearchCommand(command).runs;
 	};
+
+	/** Whether one assistant tool-call block is a workspace search: a gated search — a grep,
+	 * find or bash-carried search — or an ls tool call, which only arms the gate and is never
+	 * refused itself. */
+	const isWorkspaceSearchCall = (name: unknown, args: unknown): boolean => name === "ls" || isGatedSearchCall(name, args);
 
 	/** The whole tool batch of one assistant turn, read from the turn's own message: Pi
 	 * prepares and executes the batch's calls only after that message ends, so the batch
@@ -993,6 +1009,13 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 			const cwd = (ctx as { cwd?: unknown } | undefined | null)?.cwd;
 			if (typeof toolName === "string" && MEMORY_READ_TOOLS.has(toolName) && gateApplies(cwd) && (activeGraphExecutions.size > 0 || batchMixesMemoryWithGraph || ((batchMixesMemoryWithSearch || searchActivity) && !credited))) {
 				return { block: true, reason: BLOCK_REASON };
+			}
+			// The search-tool gate shares the handler, the scoping, and the credit: a grep, find or
+			// bash-carried search is admitted only once a codegraph query or explore has finalized in
+			// this user prompt. A search listed beside that query in one batch is refused the same
+			// way, because Pi admits the whole batch before any of its calls runs.
+			if (!credited && typeof toolName === "string" && isGatedSearchCall(toolName, (event as { input?: unknown } | undefined | null)?.input) && gateApplies(cwd)) {
+				return { block: true, reason: SEARCH_BLOCK_REASON };
 			}
 			return undefined;
 		} catch {
