@@ -3992,6 +3992,61 @@ test("a subagent child's search in a workspace without an index is refused: inde
 	assert.deepEqual(runs, [["init", "-y"]], "the parent session's pass runs the init the child was refused");
 });
 
+test("(t6c) a child's call that still asks for init gets the retired-operation reason first and runs nothing", async (t) => {
+	withTempHome(t);
+	const checks = armNoInstallChecks(t);
+	const cwd = markedWorkspace(t);
+	const calls: string[] = [];
+	const tool = createCodeGraphTool(undefined, {
+		daemonExplore: async () => {
+			calls.push("daemon");
+			return { status: "ok", text: "unexpected answer" };
+		},
+		rewarm: noRewarm,
+		syncRun: async (args) => {
+			calls.push([...args].join(" "));
+			return true;
+		},
+	});
+	const previous = process.env.GENTLE_PI_AGENTS_CHILD;
+	process.env.GENTLE_PI_AGENTS_CHILD = "1";
+	t.after(() => {
+		if (previous === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+		else process.env.GENTLE_PI_AGENTS_CHILD = previous;
+	});
+
+	const result = await tool.execute("test", { operation: "init" } as unknown as CodeGraphToolParameters, undefined, undefined, { cwd } as ExtensionContext);
+
+	assert.deepEqual(result.content, [{ type: "text", text: "CodeGraph has no init operation: the tool creates the index itself before a query or an explore when the workspace has none." }], "the retired operation is answered, not run");
+	assert.deepEqual(calls, [], "neither an index command nor a search runs");
+	assert.equal(checks.installs(), 0, "the retired operation never reaches the readiness pass");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false, "nothing is created");
+});
+
+test("(t6d) a parent search in an unindexed workspace without a project marker runs no readiness pass and no index command", async (t) => {
+	withoutChildEnv(t);
+	withTempHome(t);
+	const checks = armNoInstallChecks(t);
+	const cwd = workspace(t);
+	const runs: string[][] = [];
+	const tool = createCodeGraphTool(undefined, {
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		syncRun: async (args) => {
+			runs.push([...args]);
+			return true;
+		},
+	});
+
+	const result = await tool.execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }], "the search proceeds as it always did without an index");
+	assert.deepEqual(runs, [], "neither an init nor a sync runs");
+	assert.equal(checks.installs(), 0, "no readiness pass starts where the runtime would not initialize");
+	assert.equal(existsSync(join(cwd, ".codegraph")), false);
+	assert.equal((result.details as { indexCreated?: true }).indexCreated, undefined, "no index was created");
+});
+
 test("a search that created the index on demand still answers and reports when git is unavailable for the local exclusion", async (t) => {
 	withoutChildEnv(t);
 	withTempHome(t);
