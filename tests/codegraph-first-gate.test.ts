@@ -435,6 +435,39 @@ test("(bp) the MCP explore cap blocks nothing and changes no credit: the explore
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_context" }), undefined, "the explore's credit keeps the armed memory gate open");
 });
 
+test("(bq) the MCP explore cap's boundaries and failures: 4 and below stay, 5 and non-numbers become 4, only a nested caller's non-empty id exempts, another tool name is untouched, and an input the cap cannot write fails open", (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	const explore = (input: object, parentToolCallId?: unknown): Record<string, unknown> => ({ toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bq", ...(parentToolCallId === undefined ? {} : { parentToolCallId }), input });
+	const capped: Array<[string, Record<string, unknown>, unknown]> = [
+		["a direct call with maxFiles 5", explore({ query: "flow", maxFiles: 5 }), 4],
+		["a direct call with maxFiles 4", explore({ query: "flow", maxFiles: 4 }), 4],
+		["a direct call with maxFiles 0", explore({ query: "flow", maxFiles: 0 }), 0],
+		["a direct call with a string maxFiles", explore({ query: "flow", maxFiles: "8" }), 4],
+		["a direct call with a null maxFiles", explore({ query: "flow", maxFiles: null }), 4],
+		["a call whose parentToolCallId is an empty string", explore({ query: "flow", maxFiles: 8 }, ""), 4],
+		["a call whose parentToolCallId is not a string", explore({ query: "flow", maxFiles: 8 }, 42), 4],
+	];
+	for (const [label, call, expected] of capped) {
+		assert.equal(fire(handlers, "tool_call", call), undefined, `${label}: the cap never blocks the call`);
+		assert.equal((call.input as { maxFiles?: unknown }).maxFiles, expected, `${label}: maxFiles is ${expected} afterwards`);
+	}
+	// The cap matches the one tool name exactly: a query, or the same tool behind another server
+	// name, is not touched.
+	for (const toolName of ["mcp__codegraph__codegraph_query", "mcp__other__codegraph_explore"]) {
+		const call = { toolName, toolCallId: "bq-name", input: { query: "flow", maxFiles: 8 } };
+		assert.equal(fire(handlers, "tool_call", call), undefined, `${toolName}: never blocks`);
+		assert.equal(call.input.maxFiles, 8, `${toolName}: is not the capped tool`);
+	}
+	// A write the cap cannot make - a frozen input, or an input that is not an object - must never
+	// surface: the call proceeds exactly as it was.
+	const frozen = Object.freeze({ query: "flow", maxFiles: 8 });
+	assert.equal(fire(handlers, "tool_call", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bq-frozen", input: frozen }), undefined, "a frozen input fails open");
+	assert.equal(frozen.maxFiles, 8, "the frozen input is unchanged");
+	assert.equal(fire(handlers, "tool_call", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bq-bare", input: "flow" }), undefined, "a non-object input fails open");
+	assert.equal(fire(handlers, "tool_call", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bq-none" }), undefined, "an event without input fails open");
+});
+
 test("(i) a hostile event payload never throws: the guards return undefined", (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
