@@ -1,0 +1,24 @@
+{
+  "name": "pi-codegraph",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CodeGraph runtime, codegraph tool and codegraph-first gates for Pi",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@types/node": "^26.6.10",
+    "typescript": "^7.0.2"
+  }
+}
