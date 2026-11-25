@@ -688,6 +688,39 @@ function bashAttemptEvidence(event: unknown): "completed" | "timeout" | "none" {
 	}) ? "timeout" : "none";
 }
 
+/** The MCP proxy name of the codegraph explore tool: the one call whose result size the cap below
+ * bounds. */
+const MCP_EXPLORE_TOOL = "mcp__codegraph__codegraph_explore";
+
+/** The most files one direct MCP explore call may list. The server's own default grows with the
+ * index (4, 5, then 8 files) and its schema allows 20, so an uncapped result can exceed Pi's
+ * 20 KB MCP result limit: the "maxFiles <= 4" rule is enforced on the call, not left to the prompt. */
+const MCP_EXPLORE_MAX_FILES_CAP = 4;
+
+/**
+ * The MCP explore cap: a direct call of mcp__codegraph__codegraph_explore - one no other tool
+ * made, so the event carries no non-empty parentToolCallId - has its input's maxFiles rewritten
+ * to 4 in place whenever the argument is absent or is not a number of 4 or less; a value of 4 or
+ * less is left alone, and nothing is ever blocked. Pi runs the call with whatever a tool_call
+ * handler leaves in event.input and re-validates nothing afterwards, so the rewrite is silent:
+ * no reason text, no visible error. A nested call - one a tool such as a codemode script made
+ * through ctx.executeTool() - is exempt and stays untouched: its result stays inside the calling
+ * tool, which pi records only as a bounded nestedCalls entry. The cap is unconditional - it
+ * consults neither the index, the credit, nor GENTLE_CODEGRAPH_MEMORY_GATE - and fails open: an
+ * event without a writable input object, or a malformed payload, leaves the call exactly as it
+ * was and never throws.
+ */
+function clampMcpExploreMaxFiles(toolName: unknown, event: unknown): void {
+	if (toolName !== MCP_EXPLORE_TOOL) return;
+	const parentToolCallId = (event as { parentToolCallId?: unknown } | undefined | null)?.parentToolCallId;
+	if (typeof parentToolCallId === "string" && parentToolCallId !== "") return;
+	const input = (event as { input?: { maxFiles?: unknown } | undefined | null } | undefined | null)?.input;
+	if (input === null || typeof input !== "object") return;
+	if (!(typeof input.maxFiles === "number" && input.maxFiles <= MCP_EXPLORE_MAX_FILES_CAP)) {
+		input.maxFiles = MCP_EXPLORE_MAX_FILES_CAP;
+	}
+}
+
 /**
  * Per-prompt codegraph-first gate (AGENTS.md Memory ordering), scoped to workspace-search
  * prompts: persistent-memory reads (mem_context, mem_search, mem_get_observation) are blocked
@@ -735,6 +768,10 @@ function bashAttemptEvidence(event: unknown): "completed" | "timeout" | "none" {
  * new user prompt resets, and that an unindexed workspace never needs. A batch that lists the
  * search beside the query is refused at admission for the same reason the memory gate refuses
  * its reads, and ls is never blocked: a directory listing only arms the search activity.
+ * The same handler also enforces the MCP explore cap: a direct call of
+ * mcp__codegraph__codegraph_explore has its input's maxFiles rewritten to 4 in place, silently,
+ * whenever the argument is absent or is not a number of 4 or less, so an explore result cannot
+ * outgrow Pi's MCP result limit; a nested call from a codemode script is exempt.
  * Wired by src/index.ts, this package's `pi.extensions` entry point, which registers the gate
  * before the codegraph tool, so its handlers see each event first.
  */
@@ -1017,6 +1054,9 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 			if (!credited && typeof toolName === "string" && isGatedSearchCall(toolName, (event as { input?: unknown } | undefined | null)?.input) && gateApplies(cwd)) {
 				return { block: true, reason: SEARCH_BLOCK_REASON };
 			}
+			// The MCP explore cap blocks nothing: it only rewrites the call's own input in place, once
+			// the gates above have let the call through, and an error inside it still fails open.
+			clampMcpExploreMaxFiles(toolName, event);
 			return undefined;
 		} catch {
 			return undefined;

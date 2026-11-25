@@ -393,6 +393,48 @@ test("(bn) the memory gate is unchanged under the same conditions: a searched pr
 	assert.equal(fire(handlers, "tool_call", GREP_CALL), undefined, "and the search gate with it");
 });
 
+/** One MCP explore call as the tool_call event delivers it: the call the MCP explore cap rewrites.
+ * A nested call - one a tool such as a codemode script made - names its caller in parentToolCallId. */
+type ExploreCall = { toolName: string; toolCallId: string; parentToolCallId?: string; input: { query: string; maxFiles?: number } };
+
+test("(bo) the MCP explore cap: a direct mcp__codegraph__codegraph_explore call has maxFiles rewritten to 4 in place when absent or over 4, while a value of 4 or less and a nested call are left alone", (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	// The cap edits the event's own input object - Pi runs the call with whatever the handler
+	// leaves there - and never blocks: every answer below is undefined, with no reason added.
+	const capped: Array<[string, ExploreCall, number]> = [
+		["a direct call with maxFiles 8", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bo1", input: { query: "flow", maxFiles: 8 } }, 4],
+		["a direct call with maxFiles omitted", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bo2", input: { query: "flow" } }, 4],
+		["a direct call with maxFiles 3", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bo3", input: { query: "flow", maxFiles: 3 } }, 3],
+		["a nested call with maxFiles 8", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bo4", parentToolCallId: "bo-caller", input: { query: "flow", maxFiles: 8 } }, 8],
+	];
+	for (const [label, call, expected] of capped) {
+		assert.equal(fire(handlers, "tool_call", call), undefined, `${label}: the cap never blocks the call`);
+		assert.equal(call.input.maxFiles, expected, `${label}: the call's input object holds maxFiles ${expected} afterwards`);
+	}
+});
+
+test("(bp) the MCP explore cap blocks nothing and changes no credit: the explore call is admitted as before, and its finalized result still lifts the search gate and the memory gate", (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	// The same uncredited fresh prompt that refuses a search admits the explore call: the gates
+	// never block it, whatever maxFiles it carries.
+	assert.deepEqual(fire(handlers, "tool_call", GREP_CALL), { block: true, reason: SEARCH_BLOCK_REASON }, "the fresh prompt has no credit yet");
+	const explore: ExploreCall = { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bp1", input: { query: "flow", maxFiles: 8 } };
+	assert.equal(fire(handlers, "tool_call", explore), undefined, "the explore call is admitted");
+	// Credit still waits for the post-execution result: the call in flight leaves the search refused.
+	fire(handlers, "tool_execution_start", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bp1", args: explore.input });
+	assert.deepEqual(fire(handlers, "tool_call", GREP_CALL), { block: true, reason: SEARCH_BLOCK_REASON }, "an explore in flight has not credited the prompt yet");
+	fire(handlers, "tool_result", { toolCallId: "bp1", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "bp1" });
+	assert.equal(fire(handlers, "tool_call", GREP_CALL), undefined, "the finalized explore credits the prompt for searches");
+	// The memory gate reads that same credit: a search armed now blocks a memory read only while
+	// the prompt is uncredited, as (bn) shows, and here leaves the read open.
+	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bp-arm", args: { pattern: "symbol" } });
+	fire(handlers, "tool_result", { toolCallId: "bp-arm" });
+	assert.equal(fire(handlers, "tool_call", { toolName: "mem_context" }), undefined, "the explore's credit keeps the armed memory gate open");
+});
+
 test("(i) a hostile event payload never throws: the guards return undefined", (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
