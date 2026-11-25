@@ -2110,7 +2110,14 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 			// warm path checks: a superseded session's late completion — its deferred start line,
 			// its index result — is discarded instead of replacing the newer session's status.
 			said = true;
-			if (ctx.hasUI) ctx.ui.notify(text, level);
+			// Pi throws from ctx.hasUI once the session was replaced, reloaded or torn down, and a
+			// notice that outlives its session by a timer tick must drop the line rather than raise
+			// out of that timer: a notice is information, the crash would not be.
+			try {
+				if (ctx.hasUI) ctx.ui.notify(text, level);
+			} catch {
+				/* a stale session's ctx drops the notice */
+			}
 		};
 		// The latest session owns the lazy re-warm's ready notice.
 		warmNoticeSay = say;

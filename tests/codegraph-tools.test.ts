@@ -31,6 +31,7 @@ import codeGraphTools, {
 	warmNotice,
 	indexStartNotice,
 	indexedNotice,
+	START_NOTICE_DELAY_MS,
 	SYNC_FRESH_WINDOW_MS,
 	DAEMON_SKIP_MS,
 	type CodeGraphRunner,
@@ -4536,4 +4537,57 @@ test("session_start reports a main-busy seed stand-down as deferred initializati
 	assert.ok(!calls().includes("init"), "no init runs: the main checkout owns index creation right now");
 	assert.equal(existsSync(join(linked, ".codegraph", "codegraph.db")), false, "the worktree still has no database");
 	await settled();
+});
+
+
+test("(t10a) a delayed start notice drops its line on a stale session ctx instead of crashing the process", async (t) => {
+	// POSIX-only: the fake CLI is a shell script.
+	if (process.platform === "win32") return t.skip("POSIX-only: the fake CLI is a shell script");
+	withoutChildEnv(t);
+	withTempHome(t);
+	armNoInstallChecks(t);
+	const bin = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-stale-bin-")));
+	writeFileSync(join(bin, "codegraph"), "#!/bin/sh\nsleep 0.6\nexit 0\n");
+	chmodSync(join(bin, "codegraph"), 0o755);
+	const previousPath = process.env.PATH;
+	process.env.PATH = `${bin}:${previousPath}`;
+	t.after(() => {
+		process.env.PATH = previousPath;
+		rmSync(bin, { recursive: true, force: true });
+	});
+	// An indexed project plans the sync, whose start notice is the one the timer defers.
+	const cwd = markedWorkspace(t);
+	mkdirSync(join(cwd, ".codegraph"));
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	codeGraphTools({
+		registerTool() {
+			/* the registered tool's shape is covered above */
+		},
+		on(event, handler) {
+			handlers.set(event, handler);
+		},
+	} as unknown as ExtensionAPI);
+	const sessionStart = handlers.get("session_start") as (event: unknown, ctx: unknown) => void;
+
+	// Pi throws from ctx.hasUI once a session was replaced or reloaded; a notice that outlives
+	// its session by even one timer tick must drop the line, never raise out of the timer.
+	const crashes: unknown[] = [];
+	const onCrash = (reason: unknown): void => {
+		crashes.push(reason);
+	};
+	process.on("uncaughtException", onCrash);
+	t.after(() => {
+		process.off("uncaughtException", onCrash);
+	});
+	const stale = {
+		cwd,
+		get hasUI(): boolean {
+			throw new Error("This extension ctx is stale after session replacement or reload.");
+		},
+	} as unknown as ExtensionContext;
+	sessionStart({ reason: "startup" }, stale);
+	await new Promise((resolve) => setTimeout(resolve, START_NOTICE_DELAY_MS + 250));
+	assert.deepEqual(crashes, [], "a stale ctx drops its notice instead of crashing the process");
 });
