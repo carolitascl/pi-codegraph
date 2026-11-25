@@ -7,6 +7,9 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
+    ],
+    "skills": [
+      "./skills/codegraph-first"
     ]
   },
   "scripts": {

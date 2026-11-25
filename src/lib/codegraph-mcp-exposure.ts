@@ -13,9 +13,10 @@ import { basename, dirname, join } from "node:path";
 /**
  * The agent mcp.json files that may carry a `codegraph` entry: the Pi agent home and the Gentle
  * Shell isolated home. Each honors the override that also moves the directory the session loads
- * mcp.json from — GENTLE_PI_AGENT_HOME, then PI_CODING_AGENT_DIR, for the Pi home (mirroring
- * resolveGentlePiAgentHome in lib/agent-home.ts) and GENTLE_SHELL_HOME for the isolated home
- * (mirroring isolatedDir in lib/gentle-shell-launcher.ts), an empty value falling through like
+ * mcp.json from — GENTLE_PI_AGENT_HOME, then PI_CODING_AGENT_DIR, for the Pi home (the rule
+ * gentle-shell's resolveGentlePiAgentHome applies in its lib/agent-home.ts, mirrored here) and
+ * GENTLE_SHELL_HOME for the isolated home (that project's isolatedDir in
+ * lib/gentle-shell-launcher.ts, mirrored here), an empty value falling through like
  * an unset one — so the targets are the session's active homes, with `home` supplying the
  * default paths only when no override is set.
  */

@@ -331,7 +331,7 @@ export interface ShimClassificationRoots {
 
 /**
  * Classifies a resolved codegraph shim path (from `which`/`where.exe`) against the three roots
- * gentle-shell can update through: the user's bun global root (`<homedir>/.bun`, where `bun add
+ * the extension can update through: the user's bun global root (`<homedir>/.bun`, where `bun add
  * -g` placed the shim), the directory `npm prefix -g` reports, or pnpm's global bin dir
  * (`pnpm bin -g`). The first matching root wins — a bun install shadows any other on PATH — and
  * anything else is "unknown", which never auto-updates: an unprovable owner is reported, never
