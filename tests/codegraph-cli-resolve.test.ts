@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clearCodegraphResolveCache, resolveCodegraphEntry, resolveCodegraphShimState, type ResolveCodegraphIo } from "../src/lib/codegraph-cli-resolve.ts";
+import { clearCodegraphResolveCache, resolveCodegraphEntry, resolveCodegraphShimState, shouldSkipUncEntry, type ResolveCodegraphIo } from "../src/lib/codegraph-cli-resolve.ts";
 
 /** A backslash without a backslash literal: keeps this file clear of escape-transport mangling. */
 const BS = String.fromCharCode(92);
@@ -10,6 +10,11 @@ const BIN = ["C:", "npm-bin"].join(BS);
 const NODE_EXE = [BIN, "node.exe"].join(BS);
 const SCRIPT_REL = ["node_modules", "@colbymchenry", "codegraph", "dist", "cli.js"].join(BS);
 const SCRIPT = [BIN, SCRIPT_REL].join(BS);
+
+/** The unreachable UNC PATH entry from finding F5: never in the file table, so only the
+ * win32 UNC skip stands between it and an existsSync probe that would block on SMB name
+ * resolution. */
+const UNC_ENTRY = [BS, BS, "offline-bench-share", "bin"].join(BS);
 
 /** One npm cmd-shim's text. `tail` is the final invocation line: the modern cmd-shim ships the
  * `endLocal & goto #_undefined_#` form (npm 9+), older npm the plain line — both invoke
@@ -439,5 +444,65 @@ test("resolveCodegraphShimState: a colocated codegraph.exe preempts the shim and
 	// A bare `codegraph` resolves codegraph.exe first under the default PATHEXT order, so the
 	// .cmd is not what actually runs and must not be reported as a proven entry.
 	assert.deepEqual(resolveCodegraphShimState(io), { status: "rejected" });
+});
+
+test("resolveCodegraphEntry: an unreachable UNC PATH entry is never probed and later entries still resolve", () => {
+	clearCodegraphResolveCache();
+	// Finding F5: a leading unreachable UNC entry made the process's first resolution block
+	// ~1.5 s inside existsSync on SMB name resolution before the scan ever reached a local
+	// entry. The win32 scan must skip UNC entries before any probe, without touching how
+	// non-UNC entries are scanned.
+	const path = [UNC_ENTRY, '"' + UNC_ENTRY + '"', BIN].join(";");
+	const { io, probes } = fakeWorld({ path, files: [
+		[[BIN, "codegraph.cmd"].join(BS), npmCmdShim(SCRIPT_REL, modernTail)],
+		[NODE_EXE, ""],
+		[SCRIPT, "cli"],
+	] });
+	assert.deepEqual(resolveCodegraphEntry(io), { node: NODE_EXE, script: SCRIPT }, "the UNC entries are skipped, so the later local installation still resolves");
+	assert.ok(probes.exists.every((probe) => !probe.startsWith(UNC_ENTRY)), "the UNC entry — quoted or bare — is never passed to existsSync");
+	const shimProbes = probes.exists.filter((probe) => probe.endsWith("codegraph.cmd"));
+	assert.deepEqual(shimProbes, [[BIN, "codegraph.cmd"].join(BS)], "the scan probes the first non-UNC shim and stops there");
+	// The skip is win32-only: with the platform simulated non-win32 the UNC entry is NOT
+	// filtered — the resolution still returns before PATH is ever read, exactly as it
+	// always has off win32. The win32 gate on the skip itself is pinned by
+	// shouldSkipUncEntry's unit test.
+	clearCodegraphResolveCache();
+	const posix = fakeWorld({ platform: "linux", path, files: [
+		[[BIN, "codegraph.cmd"].join(BS), npmCmdShim(SCRIPT_REL, modernTail)],
+		[NODE_EXE, ""],
+		[SCRIPT, "cli"],
+	] });
+	assert.deepEqual(resolveCodegraphShimState(posix.io), { status: "miss" }, "off win32 nothing is resolved, UNC entry or not");
+	assert.equal(posix.probes.path, 0, "PATH is never read off win32");
+	assert.deepEqual(posix.probes.exists, [], "nothing is probed off win32, so the UNC entry is not filtered there");
+	clearCodegraphResolveCache();
+});
+
+test("resolveCodegraphEntry: a missing non-UNC entry is still probed and PATH order is preserved", () => {
+	clearCodegraphResolveCache();
+	// The UNC skip must not reorder, truncate, or otherwise alter how non-UNC entries are
+	// scanned: a local entry whose shim is absent is still probed exactly as before, and
+	// the scan keeps walking PATH in order to the first shim cmd.exe would run.
+	const missingBin = ["C:", "missing-bin"].join(BS);
+	const { io, probes } = fakeWorld({ path: [missingBin, BIN].join(";"), files: [
+		[[BIN, "codegraph.cmd"].join(BS), npmCmdShim(SCRIPT_REL, modernTail)],
+		[NODE_EXE, ""],
+		[SCRIPT, "cli"],
+	] });
+	assert.deepEqual(resolveCodegraphEntry(io), { node: NODE_EXE, script: SCRIPT }, "a missing non-UNC entry is skipped by existsSync alone, exactly as before");
+	const shimProbes = probes.exists.filter((probe) => probe.endsWith("codegraph.cmd"));
+	assert.deepEqual(shimProbes, [[missingBin, "codegraph.cmd"].join(BS), [BIN, "codegraph.cmd"].join(BS)], "every non-UNC entry is still visited, in PATH order");
+	clearCodegraphResolveCache();
+});
+
+test("shouldSkipUncEntry: the PATH scan's UNC skip is a win32-only gate", () => {
+	// The predicate is the only seam where a non-win32 platform can reach the skip decision:
+	// the resolver's own platform gate returns before PATH is ever read off win32, so the
+	// non-win32 platform simulation for the gate lives here, on the predicate itself.
+	assert.equal(shouldSkipUncEntry(UNC_ENTRY, "win32"), true, "win32: a UNC entry is skipped before any probe");
+	assert.equal(shouldSkipUncEntry(UNC_ENTRY, "linux"), false, "non-win32: the UNC entry is not filtered");
+	assert.equal(shouldSkipUncEntry(UNC_ENTRY, "darwin"), false, "non-win32: the UNC entry is not filtered");
+	assert.equal(shouldSkipUncEntry(BIN, "win32"), false, "a drive-anchored entry is never filtered");
+	assert.equal(shouldSkipUncEntry("." + BS + "tools", "win32"), false, "a relative entry is never filtered");
 });
 
