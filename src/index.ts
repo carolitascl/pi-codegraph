@@ -1,6 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import codegraphFirstGate from "./extensions/codegraph-first-gate.ts";
 import codeGraphTools from "./extensions/codegraph-tools.ts";
+import { startSessionExposureChain, stopSessionExposureChain } from "./lib/codegraph-mcp-exposure.ts";
+import { CHILD_ENV } from "./lib/codegraph-readiness.ts";
 
 /**
  * pi-codegraph entry point: the codegraph-first gates, then the codegraph tool with its
@@ -10,4 +12,21 @@ import codeGraphTools from "./extensions/codegraph-tools.ts";
 export default function piCodegraph(pi: ExtensionAPI): void {
   codegraphFirstGate(pi);
   codeGraphTools(pi);
+  // The session's `serve --mcp` chain is session-scoped — it serves this session's project
+  // path — so it must not outlive the session (the study's F11 finding). The chain is
+  // recorded when a session starts and stopped, with the exposure module's confirmed
+  // process-tree kill, when the runtime tears the session down (quit, reload, or session
+  // replacement). The stop is fail-open and bounded: a teardown that cannot run never
+  // surfaces into a host that is already shutting down. A subagent child never owns the
+  // session's chain, so it records and stops nothing.
+  pi.on?.("session_start", (_event, ctx) => {
+    if (process.env[CHILD_ENV] === "1") return;
+    startSessionExposureChain(ctx.cwd);
+  });
+  pi.on?.("session_shutdown", (_event, ctx) => {
+    if (process.env[CHILD_ENV] === "1") return;
+    void stopSessionExposureChain(ctx.cwd).catch(() => {
+      /* fail-open: the session is already ending */
+    });
+  });
 }
