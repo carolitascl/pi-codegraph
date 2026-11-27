@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveCodegraphShimState, type CodegraphShimResolution } from "../lib/codegraph-cli-resolve.ts";
-import { exploreViaDaemon, MAX_REPLY_CHARS, type DaemonCallResult } from "../lib/codegraph-daemon.ts";
+import { daemonFor, daemonHealth, exploreViaDaemon, MAX_REPLY_CHARS, type DaemonCallResult } from "../lib/codegraph-daemon.ts";
 import { seedWorktreeIndex } from "../lib/codegraph-seed.ts";
 import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, planIndexAction, prepareReadiness, runCodegraph, runCodegraphSeedSync, syncBeforeSearch, warmUpDaemon, warmUpDaemonDetailed, WARMUP_TIMEOUT_MS, type IndexAction, type IndexState, type ReadinessInput, type ReadinessResult, type SearchSyncInput, type SessionStartReason, type WarmUpOutcome } from "../lib/codegraph-readiness.ts";
 import { ensureDirectExposureInAgentHomes, type EnsureExposureIo } from "../lib/codegraph-mcp-exposure.ts";
@@ -1455,18 +1455,21 @@ export function armStartupDaemonSkipForTest(workspace: string): () => void {
 let warmNoticeSay: ((text: string, level: "info" | "warning") => void) | undefined;
 
 /**
- * How long a settled pre-query sync keeps a win32 root fresh: consecutive searches inside this
- * window run no `sync -q` of their own — each one is a full CLI startup on Windows (×5 on a
- * network share). POSIX refreshes before every search exactly as before (S11).
+ * How long a settled pre-query freshness signal — a successful sync, or a live daemon's answered
+ * health probe — keeps a win32 root fresh: consecutive searches inside this window run no
+ * `sync -q` of their own — each one is a full CLI startup on Windows (×5 on a network share).
+ * POSIX refreshes before every search exactly as before (S11).
  */
 export const SYNC_FRESH_WINDOW_MS = 60_000;
 
 /**
- * The canonical roots (resolveWorkspaceCwd already realpath'ed them) whose last pre-query sync
- * settled without failure, and when — bound to the generation of the index that sync served,
- * the `.codegraph` directory's filesystem identity: a sync writes inside that directory, but a
- * rebuild replaces it wholesale, and freshness paid against one generation must never serve a
- * different one. Reset at every prompt boundary by clearSearchWindow, so the first search of each user prompt syncs.
+ * The canonical roots (resolveWorkspaceCwd already realpath'ed them) whose last pre-query
+ * freshness signal settled — a sync that ran without failure, or a live daemon's answered health
+ * probe — and when, bound to the generation of the index that signal served, the `.codegraph`
+ * directory's filesystem identity: a sync writes inside that directory, but a rebuild replaces
+ * it wholesale, and freshness paid against one generation must never serve a different one. Reset
+ * at every prompt boundary by clearSearchWindow, so the first search of each user prompt pays for
+ * its freshness again.
  * Win32 only (S4/S11).
  */
 const syncFreshAt = new Map<string, { at: number; generation: string }>();
@@ -1491,7 +1494,7 @@ function indexGeneration(cwd: string): string | undefined {
  */
 const searchSyncOutcome = new Map<string, Promise<void>>();
 
-/** A new user prompt starts a new search window: git, the local exclusion, the daemon, and the win32 sync freshness are re-asked once. The index refreshes before every search on POSIX; on win32 a settled sync keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
+/** A new user prompt starts a new search window: git, the local exclusion, the daemon, and the win32 sync freshness are re-asked once. The index refreshes before every search on POSIX; on win32 a settled freshness signal keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
 export function clearSearchWindow(): void {
 	workspaceVerified.clear();
 	excludeApplied.clear();
@@ -1620,7 +1623,9 @@ export const START_NOTICE_DELAY_MS = 250;
  * Awaits the index refresh for `cwd` and returns whether one covered this search: a subagent
  * child or an unindexed workspace never refreshes, and every other search waits for its refresh
  * to settle — a call that arrives while one is in flight awaits that same job — so the query
- * reads fresh data.
+ * reads fresh data. On win32, a freshness miss beside a live, serving daemon refreshes nothing:
+ * the daemon's watcher keeps the index fresh by itself, its answered health probe opens the
+ * freshness window, and the search proceeds straight to the query.
  */
 export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: SearchSyncInput["run"] = runCodegraph, opts?: { indexed?: boolean; registryDir?: string; sleep?: (ms: number) => Promise<void> }): Promise<boolean> {
 	if (process.env[CHILD_ENV] === "1") return false;
@@ -1641,6 +1646,22 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 		if (running) {
 			await running;
 			return true;
+		}
+		// A live, serving daemon keeps the index fresh by itself: its recursive watcher auto-syncs
+		// every save, so a prompt-first freshness miss beside one spawns no `sync -q` — a full CLI
+		// startup on Windows — and the daemon's answered health probe pays the freshness window a
+		// settled sync would. Anything short of a live daemon with an answered probe — no daemon,
+		// a dead pid, a wedged or hello-silent one (the hello-failure memo answers not-live for its
+		// window) — falls through to the refresh below exactly as before: fail-closed, the refresh
+		// decides freshness.
+		try {
+			if (daemonFor(cwd, opts?.registryDir).alive && (await daemonHealth(cwd, opts?.registryDir)) === "ok") {
+				const generation = indexGeneration(cwd);
+				if (generation !== undefined) syncFreshAt.set(cwd, { at: Date.now(), generation });
+				return false;
+			}
+		} catch {
+			/* fail-closed: the refresh below decides freshness */
 		}
 	}
 	let failed = false;

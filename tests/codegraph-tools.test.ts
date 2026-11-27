@@ -11,7 +11,7 @@ import { clearCodegraphResolveCache, resolveCodegraphShimState } from "../src/li
 import { MAX_REPLY_CHARS, resetDaemonRegistryMemo, type DaemonCallResult } from "../src/lib/codegraph-daemon.ts";
 import { acquireInitLock, leaseHostIdentity, leaseMachineIdentity, lockPathFor } from "../src/lib/codegraph-lease.ts";
 import type { EnsureExposureIo } from "../src/lib/codegraph-mcp-exposure.ts";
-import { INIT_RETRY_COUNT, SYNC_RETRY_DELAY_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
+import { INIT_RETRY_COUNT, LOCK_LOSER_ADOPT_MS, LOCK_LOSER_POLL_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
 import codeGraphTools, {
 	armCodegraphEntryResolverForTest,
 	armCodegraphExecForTest,
@@ -1301,6 +1301,82 @@ test("win32: a new user prompt ends the freshness window, so the first search of
 	const next = await tool.execute("test", { operation: "query", query: "three" }, undefined, undefined, ctx);
 	assert.equal((next.details as { syncTriggered?: boolean }).syncTriggered, true, "the first search of the next prompt refreshes again");
 	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]], "one sync per prompt boundary, not one per search");
+});
+
+test("win32: the first search of a prompt beside a live, serving daemon spawns no sync; the daemon answers", async (t) => {
+	withoutChildEnv(t);
+	if (process.platform !== "win32") return t.skip("the pre-search freshness gate is win32-only");
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	// A live, answering daemon registered for this project: the same fixture the warm gate's
+	// health probe speaks to, so the freshness gate's daemon answer is observable end to end.
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-daemonfresh-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const registryDir = join(home, ".codegraph", "daemons");
+	mkdirSync(registryDir, { recursive: true });
+	const socketPath = nativeSocketPath(home);
+	const server = fakeDaemonServer();
+	await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	writeFileSync(join(registryDir, "record.json"), JSON.stringify({ root: cwd, socketPath, startedAt: 1, pid: process.pid }));
+	// The registry dir rides the tool option: a runner that snapshots homedir() at process
+	// start never sees a HOME redirect made inside the test.
+	t.after(() => resetDaemonRegistryMemo());
+	resetDaemonRegistryMemo();
+	let syncRuns = 0;
+	const syncRun = async (args: readonly string[]): Promise<boolean> => {
+		syncRuns += 1;
+		return true;
+	};
+	const tool = createCodeGraphTool(async () => ({ stdout: "cli answer", stderr: "" }), {
+		registryDir,
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		syncRun,
+	});
+	const ctx = { cwd } as ExtensionContext;
+
+	// The prompt-first search: the per-prompt window was cleared, the daemon is live and serves,
+	// and its recursive watcher already auto-syncs every save — no `sync -q` spawn may pay for it.
+	const first = await tool.execute("test", { operation: "query", query: "one" }, undefined, undefined, ctx);
+	assert.equal(syncRuns, 0, "a live, serving daemon answers the freshness miss: no sync spawn");
+	assert.match(first.content[0].text, /daemon answer/);
+	assert.equal((first.details as { viaDaemon?: boolean }).viaDaemon, true, "the search still answers through the daemon");
+	assert.equal((first.details as { syncTriggered?: boolean }).syncTriggered, undefined, "no refresh of its own ran");
+
+	// The daemon's answered health opened the freshness window: a second search of the same
+	// prompt is served by that stamp even once the daemon is gone — no probe, no sync, no spawn.
+	rmSync(join(registryDir, "record.json"), { force: true });
+	resetDaemonRegistryMemo();
+	const second = await tool.execute("test", { operation: "query", query: "two" }, undefined, undefined, ctx);
+	assert.equal(syncRuns, 0, "the daemon-paid freshness window serves the rest of the prompt");
+	assert.match(second.content[0].text, /daemon answer/);
+});
+
+test("win32: the first search of a prompt with no live daemon still pays exactly one sync spawn", async (t) => {
+	withoutChildEnv(t);
+	if (process.platform !== "win32") return t.skip("the pre-search freshness gate is win32-only");
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	let syncRuns = 0;
+	const syncRun = async (args: readonly string[]): Promise<boolean> => {
+		syncRuns += 1;
+		return true;
+	};
+	const tool = createCodeGraphTool(async () => ({ stdout: "cli answer", stderr: "" }), {
+		// A registry dir with no record: no daemon answers the freshness miss, so the sync runs
+		// exactly as it did before the daemon gate existed.
+		registryDir: join(cwd, "no-registry"),
+		daemonExplore: daemonOk,
+		rewarm: noRewarm,
+		syncRun,
+	});
+	const ctx = { cwd } as ExtensionContext;
+
+	const first = await tool.execute("test", { operation: "query", query: "one" }, undefined, undefined, ctx);
+	assert.equal(syncRuns, 1, "no daemon to answer the freshness miss: exactly one sync spawn, as before");
+	assert.match(first.content[0].text, /daemon answer/);
+	assert.equal((first.details as { syncTriggered?: boolean }).syncTriggered, true, "the refresh covered the search");
 });
 
 test("win32: an index replaced inside the freshness window is refreshed again, not served by the old generation", async (t) => {
@@ -4213,7 +4289,7 @@ test("awaitSearchSync: a failing sync beside a live daemon notifies info, a daem
 	assert.equal(notices[1].text, `codegraph sync failed in ${deadCwd}`);
 });
 
-test("one budget covers the whole live-daemon refresh: the retry and the backoff draw on what the first attempt left", async (t) => {
+test("one budget covers the whole live-daemon refresh: the retry and the lock-loser wait draw on what the first attempt left", async (t) => {
 	withoutChildEnv(t);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
@@ -4222,11 +4298,14 @@ test("one budget covers the whole live-daemon refresh: the retry and the backoff
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	writeFileSync(join(registry, "record.json"), JSON.stringify({ root: cwd, socketPath: socket, startedAt: 1, pid: process.pid }));
+	// The busy window that never clears: the concurrent writer stays live for the whole wait, so
+	// the poll runs its full bounded window and the retry draws on the budget that survives it.
+	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 	const budgets: number[] = [];
 	const sleeps: number[] = [];
 	// The module's clock is driven only by the injected seams, so the budget arithmetic is
 	// observable without one real 120-second wait: the sleep advances the clock exactly the
-	// way the real backoff would.
+	// way the real wait would.
 	let now = Date.now();
 	const realNow = Date.now;
 	Date.now = () => now;
@@ -4247,11 +4326,11 @@ test("one budget covers the whole live-daemon refresh: the retry and the backoff
 	});
 
 	assert.equal(refreshed, true, "a refresh covered the search even though the sync failed");
-	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "one full backoff separates the two attempts");
+	assert.deepEqual(sleeps, Array(LOCK_LOSER_ADOPT_MS / LOCK_LOSER_POLL_MS).fill(LOCK_LOSER_POLL_MS), "the wait polls at the lock-loser cadence and never outlives its window");
 	assert.equal(budgets.length, 2, "the failing sync beside a live daemon is retried once");
 	assert.equal(budgets[0], SYNC_TIMEOUT_MS, "the first attempt gets the whole sync budget");
-	assert.equal(budgets[1], SYNC_TIMEOUT_MS - SYNC_RETRY_DELAY_MS, "a fast-failing first attempt leaves the budget minus the backoff for the retry");
-	assert.ok(budgets[1] + sleeps[0] <= SYNC_TIMEOUT_MS, "attempt plus backoff plus retry stay inside one sync budget");
+	assert.equal(budgets[1], SYNC_TIMEOUT_MS - LOCK_LOSER_ADOPT_MS, "a fast-failing first attempt leaves the budget minus the bounded wait for the retry");
+	assert.ok(budgets[1] + sleeps.reduce((total, ms) => total + ms, 0) <= SYNC_TIMEOUT_MS, "attempt plus wait plus retry stay inside one sync budget");
 });
 
 test("a refresh whose first attempt spent the whole budget ends there: no backoff, no second attempt", async (t) => {
@@ -4288,7 +4367,7 @@ test("a refresh whose first attempt spent the whole budget ends there: no backof
 
 	assert.equal(refreshed, true, "the budget-exhausted refresh still settled before the search");
 	assert.deepEqual(budgets, [SYNC_TIMEOUT_MS], "the whole-budget refresh makes exactly one attempt");
-	assert.deepEqual(sleeps, [], "no backoff fits what the first attempt already spent");
+	assert.deepEqual(sleeps, [], "no wait fits what the first attempt already spent");
 });
 
 /** Drives the REAL session_start wiring end to end: a fake codegraph CLI first on PATH, the
