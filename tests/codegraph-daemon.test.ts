@@ -331,6 +331,49 @@ test("a silent newer daemon hands the remaining budget to the older socket", asy
 	);
 });
 
+test("a registry entry that failed hello is skipped by the next search in the same process", async (t) => {
+	// A daemon that accepts connections but never says hello passes every liveness check while every
+	// search pays its hello timeout: the failure is remembered per entry, and the next search in this
+	// process skips that entry entirely — no connection, the CLI fallback verdict — while an
+	// unaffected sibling entry on the same root keeps serving.
+	resetDaemonRegistryMemo();
+	const alone = dir(t, "hello-skip");
+	const silent = fakeDaemon(t, alone, undefined, INITIALIZED, ANSWER);
+	await silent.ready;
+	assert.deepEqual(
+		await exploreViaDaemon(alone, "codegraph_explore", { query: "main" }, 5_000, silent.registryDir, 50),
+		{ status: "timeout" },
+		"the first search pays the hello timeout exactly as before",
+	);
+	const connected = silent.connections();
+	assert.deepEqual(
+		await exploreViaDaemon(alone, "codegraph_explore", { query: "main" }, 5_000, silent.registryDir, 50),
+		{ status: "unavailable" },
+		"the second search finds no daemon to ask and answers the way the CLI fallback path expects",
+	);
+	assert.equal(silent.connections(), connected, "the second search never connected to the silent daemon again");
+
+	const shared = dir(t, "hello-skip-sibling");
+	const registryDir = dir(t, "hello-skip-sibling-registry");
+	const bad = fakeDaemon(t, shared, undefined, INITIALIZED, ANSWER, { registryDir, recordName: "bad.json", startedAt: 2 });
+	const good = fakeDaemon(t, shared, HELLO, INITIALIZED, ANSWER, { registryDir, recordName: "good.json", startedAt: 1 });
+	await bad.ready;
+	await good.ready;
+	assert.deepEqual(
+		await exploreViaDaemon(shared, "codegraph_explore", { query: "main" }, 5_000, registryDir, 50),
+		{ status: "ok", text: "daemon answer" },
+		"the first search pays the silent entry's hello timeout and the sibling answers",
+	);
+	const badConnections = bad.connections();
+	assert.deepEqual(
+		await exploreViaDaemon(shared, "codegraph_explore", { query: "main" }, 5_000, registryDir, 50),
+		{ status: "ok", text: "daemon answer" },
+		"the second search asks the sibling directly",
+	);
+	assert.equal(bad.connections(), badConnections, "only the first search connected to the entry that failed hello");
+	assert.ok(good.connections() >= 2, "the sibling entry kept serving both searches");
+});
+
 test("exploreViaDaemon opens no socket once the deadline is spent", async (t) => {
 	const project = dir(t, "spent");
 	const daemon = fakeDaemon(t, project, HELLO, INITIALIZED, ANSWER);
