@@ -43,9 +43,6 @@ export type SeedSyncReport = boolean | { ok: boolean; removedEntries: boolean };
 export const WARMUP_TIMEOUT_MS = 120_000;
 export const SYNC_TIMEOUT_MS = 120_000;
 
-/** One retry after this backoff when a sync beside a live daemon fails: short enough that a collision with another session's sync costs seconds, while the shared SYNC_TIMEOUT_MS deadline still bounds both attempts. */
-export const SYNC_RETRY_DELAY_MS = 2_000;
-
 /** What a codegraph command reported about itself; the stdout/stderr tails are bounded by the runner. */
 export interface CodegraphCommandInfo {
 	ok: boolean;
@@ -87,12 +84,18 @@ export function firstLineOf(error: unknown, max?: number): string {
 }
 
 /**
- * One sync -q beside a live daemon, retried once after a backoff when it fails: the CLI coexists
- * with the daemon by design and its busy windows close by themselves, so one retry absorbs the
- * transient failure without touching the lease design. One deadline covers the complete refresh:
- * both attempts and the backoff draw on the same SYNC_TIMEOUT_MS budget, so the sequence can never
- * run twice the timeout plus the backoff — a first attempt that already spent the budget ends the
- * refresh instead of buying a retry no budget is left for. The sink receives the last attempt outcome.
+ * One sync -q beside a live daemon, retried once when it fails: the CLI coexists with the daemon
+ * by design and its busy windows close by themselves, so one retry absorbs the transient failure
+ * without touching the lease design. The wait between the attempts is the lock-loser shape, not a
+ * fixed backoff: a sync that failed beside a live daemon lost a busy window to a concurrent writer
+ * — the daemon's own auto-sync or another session's sync, both of them live in
+ * `.codegraph/codegraph.lock` while they write — so the retry polls that writer's completion at
+ * the lock-loser cadence inside its adoption window and runs the moment it clears (or when the
+ * window bounds the wait); a loser that lost to a winner completes in poll ticks, not in a fixed
+ * delay. One deadline covers the complete refresh: both attempts and the wait draw on the same
+ * SYNC_TIMEOUT_MS budget, so the sequence can never run twice the timeout plus the wait — a first
+ * attempt that already spent the budget ends the refresh instead of buying a retry no budget is
+ * left for. The sink receives the last attempt outcome.
  */
 async function runSyncWithRetry(
 	run: CodegraphRun,
@@ -104,14 +107,19 @@ async function runSyncWithRetry(
 	const deadline = Date.now() + SYNC_TIMEOUT_MS;
 	const attempt = (timeoutMs: number): Promise<boolean> => run(["sync", "-q"], cwd, timeoutMs, onSpawn, sink);
 	if (await attempt(SYNC_TIMEOUT_MS)) return true;
-	// The backoff is worth waiting only when a usable budget survives it for the retry.
-	if (deadline - Date.now() <= SYNC_RETRY_DELAY_MS) return false;
-	await sleep(SYNC_RETRY_DELAY_MS);
-	// A suspended host can resume past the deadline mid-backoff: a retry with a nonpositive
+	// The lock-loser wait: the busy window a failed sync lost is a live writer in codegraph.lock,
+	// and that writer's completion is the moment the retry can succeed — poll for it at the
+	// lock-loser cadence instead of sleeping a fixed delay. Bounded by the adoption window and by
+	// the one-deadline budget; a writer that is already gone (or never was) retries at once.
+	const waitUntil = Date.now() + LOCK_LOSER_ADOPT_MS;
+	while (Date.now() < waitUntil && deadline - Date.now() > 0 && codegraphWritingIndex(cwd)) {
+		await sleep(LOCK_LOSER_POLL_MS);
+	}
+	// A suspended host can resume past the deadline mid-wait: a retry with a nonpositive
 	// budget would still start a real child and run its whole timeout cleanup for nothing —
 	// the first failure stands.
 	if (deadline - Date.now() <= 0) return false;
-	// A `.codegraph` that became a link during the backoff is another checkout's index by now —
+	// A `.codegraph` that became a link during the wait is another checkout's index by now —
 	// the same directory a fresh refresh would refuse — so the retry must not lower the guard
 	// the first attempt ran under.
 	if (!safeIndexDirectory(cwd)) return false;
@@ -320,11 +328,14 @@ export function spawnCodegraph(args: readonly string[], stdio: ReadonlyArray<"pi
 }
 
 
-/** How long an early-exiting warm-up child waits for another session's daemon to appear: the
- * lock loser of two racing sessions exits while the winner is still starting. */
-const LOCK_LOSER_ADOPT_MS = 5_000;
-/** How often the lock-loser adoption poll re-reads the daemon registry for the winner. */
-const LOCK_LOSER_POLL_MS = 250;
+/** How long a lock loser waits for the winner it lost to: an early-exiting warm-up child waits
+ * for the racing winner's daemon to appear, and a failed sync's retry waits for the concurrent
+ * writer (the daemon's own auto-sync or another session's sync, both live in
+ * `.codegraph/codegraph.lock`) to complete before retrying anyway — a bound, never a timer. */
+export const LOCK_LOSER_ADOPT_MS = 5_000;
+/** How often a lock-loser poll re-checks its winner: the warm-up's registry re-read and the sync
+ * retry's writer-lock re-read. */
+export const LOCK_LOSER_POLL_MS = 250;
 
 /** The idle timeout of the server the warm-up starts, in milliseconds. The CLI's daemon defaults
  * to 300 s (600 s while an MCP server holds the project), so a warmed-up server outlived its

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -13,11 +15,15 @@ import {
 	fileIdentity,
 	lockPathFor,
 	releaseConfigLock,
+	startSessionExposureChain,
+	stopSessionExposureChain,
 	takeOverStaleConfigLock,
 	type AtomicFileIo,
 	type EnsureExposureIo,
 	type PublishHooks,
+	type SessionServeChain,
 } from "../src/lib/codegraph-mcp-exposure.ts";
+import type { TaskkillSpawn } from "../src/lib/codegraph-readiness.ts";
 
 /** In-memory io: the config files a test starts with, and every write it saw. */
 function harness(files: Record<string, string>): { io: EnsureExposureIo; files: Record<string, string>; writes: Map<string, string> } {
@@ -1158,4 +1164,65 @@ test("ensureDirectExposure: a takeover injected after the staging refuses the pu
 	assert.equal(readFileSync(config, "utf8"), WITH_CODEGRAPH, "the config is left exactly as it was");
 	assert.equal(readFileSync(lock, "utf8"), "4321:successor\n", "the successor's lock survives the refused publish and the displaced release");
 	assert.deepEqual(readdirSync(dir).sort(), [".mcp.json.lock", "mcp.json"], "the abandoned replacement leaves no temporary or claim files");
+});
+
+test("stopSessionExposureChain: ending a session stops only its own serve chain, with a confirmed tree kill", async () => {
+	// F11: one serve --mcp chain per session, keyed by the session project path, and the
+	// chain must not outlive the session that started it. The fake serve processes stand in
+	// for the chains (the pids the study measured), the injected taskkill spawn is the
+	// confirmed helper's own seam, and the platform seam pins each kill arm off the host.
+	const chains = new Map<string, SessionServeChain[]>([
+		["/proj/a", [{ pid: 9076 }]],
+		["/proj/b", [{ pid: 7712 }]],
+	]);
+	const discovery = (project: string): SessionServeChain[] => chains.get(project) ?? [];
+	const taskkillArgs: string[][] = [];
+	// A taskkill stand-in that records its invocation and exits cleanly: the clean exit is
+	// the helper's own confirmation that the whole tree was taken.
+	const confirmedTaskkill: TaskkillSpawn = (_file, args) => {
+		taskkillArgs.push([...args]);
+		const child = new EventEmitter() as unknown as ChildProcess;
+		child.unref = () => {};
+		queueMicrotask(() => child.emit("exit", 0));
+		return child;
+	};
+	startSessionExposureChain("/proj/a");
+	startSessionExposureChain("/proj/b");
+	const ended = await stopSessionExposureChain("/proj/a", {
+		chains: discovery,
+		platform: () => "win32",
+		taskkill: confirmedTaskkill,
+	});
+	assert.equal(ended.stopped, true, "the ended session chain was found and signalled");
+	assert.equal(ended.confirmed, true, "the kill confirmed the whole tree gone");
+	assert.deepEqual(taskkillArgs, [["/pid", "9076", "/T", "/F"]], "the confirmed tree kill was issued for the ended session chain alone");
+	// POSIX: the same stop call runs, through the platform-split kill arm.
+	startSessionExposureChain("/proj/a");
+	const posixKills: number[] = [];
+	const posixEnded = await stopSessionExposureChain("/proj/a", {
+		chains: discovery,
+		platform: () => "linux",
+		posixKill: (pid, onSettled) => {
+			posixKills.push(pid);
+			onSettled(true);
+		},
+	});
+	assert.deepEqual(posixKills, [9076], "the POSIX arm signals the same chain process group");
+	assert.equal(posixEnded.confirmed, true, "the POSIX arm settles the same stop call");
+	// The second session chain was untouched by the first session end.
+	const secondEnded = await stopSessionExposureChain("/proj/b", {
+		chains: discovery,
+		platform: () => "win32",
+		taskkill: confirmedTaskkill,
+	});
+	assert.equal(secondEnded.stopped, true, "the second session chain stops at its own end");
+	assert.deepEqual(taskkillArgs, [["/pid", "9076", "/T", "/F"], ["/pid", "7712", "/T", "/F"]], "the second session chain is signalled only by its own end");
+	// A session that never started a chain stops nothing.
+	const unknown = await stopSessionExposureChain("/proj/none", {
+		chains: discovery,
+		platform: () => "win32",
+		taskkill: confirmedTaskkill,
+	});
+	assert.equal(unknown.stopped, false, "a session without a recorded chain issues no kill");
+	assert.equal(taskkillArgs.length, 2, "no further taskkill ran");
 });

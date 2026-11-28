@@ -20,6 +20,7 @@ import {
 	INIT_RETRY_COUNT,
 	killedProcessGone,
 	killWindowsTree,
+	LOCK_LOSER_POLL_MS,
 	maybeRewarm,
 	planIndexAction,
 	prepareReadiness,
@@ -31,7 +32,6 @@ import {
 	setTreeKillSeamForTests,
 	skipsSession,
 	spawnCodegraph,
-	SYNC_RETRY_DELAY_MS,
 	SYNC_TIMEOUT_MS,
 	syncBeforeSearch,
 	warmUpDaemon,
@@ -3373,19 +3373,23 @@ test("prepareReadiness: a main-busy seed stands down benignly with nothing to wa
 	assert.deepEqual(calls, [], "no init, no warm: the main checkout owns the moment");
 });
 
-test("prepareReadiness: a failed sync beside a live daemon is retried once after a backoff", async (t) => {
+test("prepareReadiness: a failed sync beside a live daemon is retried once the concurrent writer completes", async (t) => {
 	const cwd = dir(t, "sync-live-retry");
 	writeDb(cwd);
 	const registry = dir(t, "sync-live-retry-registry");
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	// The busy window the first attempt lost: a live writer in codegraph.lock, cleared by the
+	// winner's completion during the loser's first poll tick.
+	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 	const calls: string[] = [];
 	const sleeps: number[] = [];
 	const result = await prepareReadiness(fakeInput(cwd, {
 		registryDir: registry,
 		sleep: async (ms) => {
 			sleeps.push(ms);
+			rmSync(join(cwd, ".codegraph", "codegraph.lock"), { force: true });
 		},
 		run: async (args) => {
 			calls.push(`run:${args.join(" ")}`);
@@ -3394,7 +3398,7 @@ test("prepareReadiness: a failed sync beside a live daemon is retried once after
 	}));
 	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" });
 	assert.deepEqual(calls, ["run:sync -q", "run:sync -q"], "the failed first sync beside a live daemon is retried once");
-	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "the retry waits exactly one backoff");
+	assert.deepEqual(sleeps, [LOCK_LOSER_POLL_MS], "the retry waits out the winner's writer in one poll tick, not a fixed backoff");
 });
 
 test("prepareReadiness: a failed sync beside a live daemon is not retried into a linked .codegraph", async (t) => {
@@ -3406,13 +3410,16 @@ test("prepareReadiness: a failed sync beside a live daemon is not retried into a
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	// The busy window the first attempt lost: the winner's writer is live in codegraph.lock when
+	// the retry decision runs, and the wait window is where the directory turns into a link.
+	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 	const calls: string[] = [];
 	let backoffs = 0;
 	const result = await prepareReadiness(fakeInput(cwd, {
 		registryDir: registry,
 		sleep: async () => {
 			backoffs += 1;
-			// The backoff window: this workspace's regular .codegraph becomes another checkout's
+			// The wait window: this workspace's regular .codegraph becomes another checkout's
 			// link, exactly the directory a fresh refresh would refuse from the start.
 			rmSync(join(cwd, ".codegraph"), { recursive: true });
 			symlinkSync(join(real, ".codegraph"), join(cwd, ".codegraph"), process.platform === "win32" ? "junction" : "dir");
@@ -3423,7 +3430,7 @@ test("prepareReadiness: a failed sync beside a live daemon is not retried into a
 		},
 		warm: async () => true,
 	}));
-	assert.equal(backoffs, 1, "the retry reached backoff");
+	assert.equal(backoffs, 1, "the retry reached its wait");
 	assert.equal(calls.length, 1, "the retry never starts into a .codegraph the refresh no longer owns");
 	assert.equal(result.ok, false, "the first failure stands: no sync runs through another checkout's link");
 });
@@ -3455,13 +3462,16 @@ test("prepareReadiness: a sync failing twice beside a live daemon reports daemon
 	assert.deepEqual(events, [{ action: "sync", ok: false, daemonAlive: true, exitCode: 1, stderrTail: "database is locked" }]);
 });
 
-test("prepareReadiness: a backoff that outlives the sync budget returns the first failure without a retry", async (t) => {
+test("prepareReadiness: a wait that outlives the sync budget returns the first failure without a retry", async (t) => {
 	const cwd = dir(t, "sync-backoff-expired");
 	writeDb(cwd);
 	const registry = dir(t, "sync-backoff-registry");
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	// The writer is live, so the retry decision actually waits: the sleep seam is where the
+	// suspended host resumes past the deadline.
+	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 	const calls: Array<{ args: string; timeoutMs: number }> = [];
 	const realNow = Date.now;
 	let resumedPastDeadline = false;
@@ -3472,7 +3482,7 @@ test("prepareReadiness: a backoff that outlives the sync budget returns the firs
 	const result = await prepareReadiness(fakeInput(cwd, {
 		registryDir: registry,
 		sleep: async () => {
-			// A suspended host resumes past the deadline mid-backoff: no budget survives for a retry.
+			// A suspended host resumes past the deadline mid-wait: no budget survives for a retry.
 			resumedPastDeadline = true;
 		},
 		run: async (args, _cwd, timeoutMs) => {
@@ -3486,13 +3496,16 @@ test("prepareReadiness: a backoff that outlives the sync budget returns the firs
 	assert.equal(calls[0]?.timeoutMs, SYNC_TIMEOUT_MS, "the one attempt ran with the full budget");
 });
 
-test("prepareReadiness: directory check exhausting the sync budget prevents retry", async (t) => {
+test("prepareReadiness: a wait that exhausts the sync budget prevents retry", async (t) => {
 	const cwd = dir(t, "sync-directory-expired");
 	writeDb(cwd);
 	const registry = dir(t, "sync-directory-expired-registry");
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	// The writer is live, so the retry decision actually reaches its wait and its budget
+	// checks: the sleep seam is where the clock moves past the deadline.
+	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 	const realNow = Date.now;
 	const start = realNow();
 	let afterBackoff = false;
@@ -3507,7 +3520,7 @@ test("prepareReadiness: directory check exhausting the sync budget prevents retr
 		warm: async () => true,
 	}));
 	assert.equal(result.ok, false);
-	assert.equal(afterBackoff, true, "the retry decision path ran: the backoff executed before the deadline was checked, not the daemonless single-shot exit");
+	assert.equal(afterBackoff, true, "the retry decision path ran: the wait executed before the deadline was checked, not the daemonless single-shot exit");
 	assert.equal(attempts, 1, "no retry starts if directory inspection exhausts the budget");
 });
 
@@ -3541,6 +3554,10 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	// The fixture also creates the .codegraph directory this test never needed before: the lock
+	// the busy window leaves lives in it. That window opens with the first attempt's own failure,
+	// never before the call (see the run seam below).
+	mkdirSync(join(cwd, ".codegraph"), { recursive: true });
 	const calls: string[] = [];
 	const sleeps: number[] = [];
 	const failures: Array<{ stage: string; info: Record<string, unknown> }> = [];
@@ -3549,10 +3566,17 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 		registryDir: registry,
 		sleep: async (ms) => {
 			sleeps.push(ms);
+			rmSync(join(cwd, ".codegraph", "codegraph.lock"), { force: true });
 		},
 		run: async (args, _cwd, _timeoutMs, _onSpawn, onInfo) => {
 			calls.push(args.join(" "));
 			if (args[0] === "sync") onInfo?.({ ok: false, exitCode: 2, stderrTail: "wedged" });
+			// The busy window the first attempt lost: the winner's writer grabs codegraph.lock as
+			// that attempt fails against it and clears it during the loser's first poll tick (the
+			// sleep seam), and the retry that follows is driven by that completion. Never before
+			// the call: a writer already live when the refresh starts is a refresh in progress,
+			// which the claim-then-adopt pre-check answers by running nothing here.
+			if (args[0] === "sync" && calls.filter((call) => call === "sync -q").length === 1) writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 			return args[0] !== "sync" || calls.filter((call) => call === "sync -q").length > 1;
 		},
 		onFailed: (stage, info) => {
@@ -3560,7 +3584,7 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 		},
 	});
 	assert.deepEqual(calls, ["sync -q", "sync -q"], "the first failing sync is retried once beside a live daemon");
-	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS]);
+	assert.deepEqual(sleeps, [LOCK_LOSER_POLL_MS], "the retry follows the winner's completion in one poll tick, not a fixed backoff");
 	assert.deepEqual(failures, [], "a successful retry reports nothing");
 
 	const deadCwd = dir(t, "search-dead-detail");
@@ -3574,6 +3598,44 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 		},
 	});
 	assert.deepEqual(deadFailures, [{ stage: "sync", info: { daemonAlive: false } }], "daemon-less failures report daemonAlive false");
+});
+
+test("syncBeforeSearch: a failed sync beside a live daemon waits out the concurrent writer, not a fixed backoff", async (t) => {
+	const cwd = dir(t, "sync-loser-winner");
+	writeDb(cwd);
+	const registry = dir(t, "sync-loser-winner-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	// The winner of two concurrent syncs holds the writer lock; it completes a moment in, the
+	// way a real concurrent session's sync child clears `.codegraph/codegraph.lock` when it
+	// settles. The loser's first attempt already failed against that busy window, which opens
+	// with that failure (the run seam below), never before the call: a writer already live when
+	// the refresh starts is a refresh in progress, which the claim-then-adopt pre-check answers
+	// by running nothing here.
+	const calls: string[] = [];
+	let retriedBesideLiveWriter = false;
+	const started = Date.now();
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		// No injected sleep: the default real timer is the loser's wait under observation, the
+		// wall-clock evidence a fixed backoff cannot fake.
+		run: async (args) => {
+			calls.push(args.join(" "));
+			if (calls.length === 1) {
+				writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
+				setTimeout(() => rmSync(join(cwd, ".codegraph", "codegraph.lock"), { force: true }), 300);
+				return false;
+			}
+			retriedBesideLiveWriter = existsSync(join(cwd, ".codegraph", "codegraph.lock"));
+			return true;
+		},
+	});
+	const waited = Date.now() - started;
+	assert.deepEqual(calls, ["sync -q", "sync -q"], "the loser retries once, after the winner's writer completed");
+	assert.equal(retriedBesideLiveWriter, false, "the retry runs only after the winner's writer completed");
+	assert.ok(waited < 3_000, `the loser waits on the winner's completion (${waited} ms), bounded far under the old fixed backoff`);
 });
 
 test("childWorktreeNeedsIndex: only a child in its own unindexed linked worktree needs an index", (t) => {

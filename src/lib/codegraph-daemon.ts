@@ -23,16 +23,18 @@ interface RegisteredDaemon {
 	pid?: number;
 }
 
-/** One query can trigger several registry scans (daemonFor, liveDaemonSockets, one per daemon attempt), so one read per project per window suffices. */
+/** One query can trigger several registry scans (daemonFor, liveDaemonEntries, one per daemon attempt), so one read per project per window suffices. */
 const REGISTRY_MEMO_MS = 1_000;
 let registryMemo: { key: string; at: number; daemons: RegisteredDaemon[] } | undefined;
 
-/** Tests reset the window so fixtures written between calls are seen again. */
+/** Tests reset the window so fixtures written between calls are seen again, and a hello failure an
+ * earlier test recorded stops skipping its entry. */
 export function resetDaemonRegistryMemo(): void {
 	registryMemo = undefined;
+	helloSkipUntil.clear();
 }
 
-/** Exported for the tests that read the registry directly; daemonFor and liveDaemonSockets call it in production. */
+/** Exported for the tests that read the registry directly; daemonFor and liveDaemonEntries call it in production. */
 /** Daemons of `root` in any spelling, newest first: the registry's records merged with the daemon the
  * project's own pid file names (see pidFileDaemon), one candidate per pid. Reads only; starts nothing.
  * The platform picks the fold: on win32 both spellings compare through the process-lifetime canonical memo.
@@ -289,8 +291,55 @@ export interface DaemonInfo {
 	root?: string;
 }
 
-/** One registry record is a live daemon when its holder still runs and its socket is still there. */
+/** Mirrors the tool layer's DAEMON_SKIP_MS window (src/extensions/codegraph-tools.ts): how long a
+ * registry entry whose daemon accepted a connection but never said hello stays distrusted. The
+ * first failure is also the last one this process pays for that entry; once the window closes the
+ * entry is probed again. */
+const DAEMON_HELLO_SKIP_MS = 60_000;
+/** The registry entries whose daemon failed hello, with the time until which each is skipped, keyed
+ * by the entry's own root spelling, pid and socket path — the identity of one registered daemon, so
+ * a replacement daemon on the same root is never penalized for the one it replaced. */
+const helloSkipUntil = new Map<string, number>();
+/** A separator no path or pid can contain, built without an escape literal so the key stays clear
+ * of escape-transport mangling — the same reason the test suite builds its pipe names from
+ * String.fromCharCode. */
+const DAEMON_KEY_SEPARATOR = String.fromCharCode(0);
+
+/** The skip key of one registry entry: its root spelling, pid and socket path together identify
+ * the daemon that failed hello; a replacement daemon answers under a new key. */
+function helloSkipKey(entry: RegisteredDaemon): string {
+	return entry.root + DAEMON_KEY_SEPARATOR + (entry.pid ?? 0) + DAEMON_KEY_SEPARATOR + entry.socketPath;
+}
+
+/** Whether this entry's daemon failed hello inside the skip window. Fail-open: a bookkeeping
+ * error answers "not skipped" rather than ever skipping a daemon nobody distrusted. */
+function helloFailed(entry: RegisteredDaemon): boolean {
+	try {
+		const until = helloSkipUntil.get(helloSkipKey(entry));
+		return until !== undefined && Date.now() < until;
+	} catch {
+		return false;
+	}
+}
+
+/** Records an entry whose daemon accepted a connection but never said hello, so the searches and
+ * health checks of this process skip it for the window and fall through to the CLI fallback
+ * instead of re-paying the hello timeout on every prompt. Fail-open: a bookkeeping error never
+ * blocks the search that observed the failure. */
+function recordHelloFailure(entry: RegisteredDaemon): void {
+	try {
+		helloSkipUntil.set(helloSkipKey(entry), Date.now() + DAEMON_HELLO_SKIP_MS);
+	} catch {
+		/* never worth failing a search over */
+	}
+}
+
+/** One registry record is a live daemon when its holder still runs and its socket is still there.
+ * An entry whose daemon failed hello inside the skip window is not one even then: it passes every
+ * liveness check while every query pays its hello timeout, so it answers not-live until the window
+ * closes — which is also what lets the warm-up paths replace it. */
 function daemonIsLive(entry: RegisteredDaemon, platform: NodeJS.Platform, deadlineAt?: number): boolean {
+	if (helloFailed(entry)) return false;
 	return entry.pid !== undefined && processAlive(entry.pid) && socketPresent(entry.socketPath, platform, deadlineAt);
 }
 
@@ -313,13 +362,13 @@ export function projectSpelling(daemon: DaemonInfo | undefined, cwd: string): st
 	return daemon?.root ?? realpathSync(cwd);
 }
 
-/** The project's live daemon sockets, newest first, discovered one candidate at a time: each pipe
+/** The project's live daemon entries, newest first, discovered one candidate at a time: each pipe
  * probe runs only when the walk reaches that candidate, so a daemon is queried before an older
  * candidate's probe can spend the shared deadline. An optional deadline bounds the registry scan
  * behind the walk and each probe it spends. */
-function* liveDaemonSockets(cwd: string, registryDir: string | undefined, deadlineAt?: number): Generator<string> {
+function* liveDaemonEntries(cwd: string, registryDir: string | undefined, deadlineAt?: number): Generator<RegisteredDaemon> {
 	for (const entry of registeredDaemons(cwd, registryDir, process.platform, deadlineAt)) {
-		if (daemonIsLive(entry, process.platform, deadlineAt)) yield entry.socketPath;
+		if (daemonIsLive(entry, process.platform, deadlineAt)) yield entry;
 	}
 }
 
@@ -488,7 +537,8 @@ function ask(socketPath: string, tool: string, args: Record<string, unknown>, ti
  * prints but without a process of its own. It only reads the daemon registry and the project's own pid file and connects: it never
  * starts a daemon, and never throws. Candidates are discovered and queried one at a time, so a
  * daemon is asked before the next candidate's pipe probe can spend the budget; a silent daemon
- * hands the rest of the budget to the next one, and the budget covers discovery too: its pipe
+ * hands the rest of the budget to the next one and is remembered for the skip window, so the next
+ * search in this process does not connect to it again; the budget covers discovery too: its pipe
  * probes shrink to the leftover and no socket opens once the deadline is spent.
  */
 export async function exploreViaDaemon(
@@ -502,13 +552,16 @@ export async function exploreViaDaemon(
 	try {
 		const deadline = Date.now() + timeoutMs;
 		let silent = false;
-		for (const socketPath of liveDaemonSockets(root, registryDir, deadline)) {
+		for (const entry of liveDaemonEntries(root, registryDir, deadline)) {
 			// Discovery and every earlier attempt already spent part of the budget; a spent deadline
 			// opens no socket, because ask's own clamp would otherwise buy one more attempt.
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) break;
-			const result = await ask(socketPath, tool, args, remaining, helloTimeoutMs);
+			const result = await ask(entry.socketPath, tool, args, remaining, helloTimeoutMs);
 			if (result.status === "silent") {
+				// The daemon accepted but never said hello: remember the entry, so the next search in
+				// this process skips it for the window instead of re-paying the hello timeout.
+				recordHelloFailure(entry);
 				silent = true;
 				continue;
 			}
@@ -531,7 +584,9 @@ export type DaemonHealth = "ok" | "wedged" | "unreachable";
  * registry check — pid running, socket present, connections accepted — and still never answer,
  * so the gate asks the live daemons one real query each (the same call the stdio warm-up makes),
  * newest first within one probe deadline, and maps the answer: ok serves, silent or timeout is
- * wedged (the daemon holds its lock and cannot serve), unavailable has nothing to talk to. Each
+ * wedged (the daemon holds its lock and cannot serve), unavailable has nothing to talk to; a
+ * silent candidate is remembered for the skip window, so the next search does not connect to it
+ * again. Each
  * candidate is discovered only when its turn comes, so an older daemon's pipe probe cannot spend
  * the budget before the newest daemon is queried. Reads and connects only: it never starts
  * anything, kills nothing, and never throws.
@@ -547,12 +602,15 @@ export async function daemonHealth(cwd: string, registryDir?: string, helloTimeo
 		// older daemon answers for a silent newest one before the gate calls the project wedged —
 		// the same fallback a search gets.
 		let wedged = false;
-		for (const socketPath of liveDaemonSockets(cwd, registryDir, deadline)) {
+		for (const entry of liveDaemonEntries(cwd, registryDir, deadline)) {
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) break;
-			const outcome = await ask(socketPath, "codegraph_explore", { query: "main" }, remaining, helloTimeoutMs);
+			const outcome = await ask(entry.socketPath, "codegraph_explore", { query: "main" }, remaining, helloTimeoutMs);
 			if (outcome.status === "ok") return "ok";
 			if (outcome.status === "silent" || outcome.status === "timeout") wedged = true;
+			// A silent health probe is the same hello failure a search pays for: remember the entry,
+			// so the searches of this process skip it for the window too.
+			if (outcome.status === "silent") recordHelloFailure(entry);
 		}
 		return wedged ? "wedged" : "unreachable";
 	} catch {

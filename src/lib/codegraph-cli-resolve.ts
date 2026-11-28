@@ -77,6 +77,18 @@ function stripPathEntry(entry: string): string {
 	return trimmed;
 }
 
+/** Whether the PATH scan skips this directory spelling as a UNC path (the leading
+ * server-share prefix, `BS + BS`): win32-only, because existsSync on an unreachable UNC
+ * entry blocks the process's first resolution on SMB name resolution (~1.5 s, finding F5),
+ * so the scan never probes one — reachable or not. POSIX PATH cannot carry the spelling,
+ * so the skip never fires there and the scan is untouched. Exported for its unit test: the
+ * resolver's own platform gate keeps non-win32 calls away from PATH entirely, so the
+ * predicate is the only seam where a non-win32 platform can be shown not to filter the
+ * entry. */
+export function shouldSkipUncEntry(dir: string, platform: NodeJS.Platform): boolean {
+	return platform === "win32" && dir.startsWith(BS + BS);
+}
+
 /** A directory spelling with its trailing separator off, so substitution cannot double it. A
  * bare drive root (`C:\`) keeps its separator: the separator IS the path. */
 function withoutTrailingSeparator(dir: string): string {
@@ -229,7 +241,7 @@ function resolveDarwinLauncherWith(io: ResolveCodegraphIo): CodegraphShimResolut
 }
 
 /** The resolution proper: darwin and win32 only — the first launcher on PATH proven, rejected
- * (win32), or a miss. Never throws. */
+ * (win32), or a miss; on win32 UNC entries are skipped unprobed (see shouldSkipUncEntry). Never throws. */
 function resolveCodegraphEntryWith(io: ResolveCodegraphIo): CodegraphShimResolution {
 	const platform = io.platform();
 	if (platform === "darwin") return resolveDarwinLauncherWith(io);
@@ -238,6 +250,13 @@ function resolveCodegraphEntryWith(io: ResolveCodegraphIo): CodegraphShimResolut
 	for (const entry of entries) {
 		const dir = stripPathEntry(entry);
 		if (dir.length === 0) continue;
+		// An unreachable UNC entry at the front of PATH blocks the process's first
+		// resolution ~1.5 s inside existsSync on SMB name resolution (finding F5), so the
+		// scan skips UNC entries before any probe: the shim, a shadowing codegraph.exe, and
+		// the shim text all sit below this continue, so a skipped entry receives none of
+		// them. The skip is win32-only (POSIX PATH cannot carry the spelling), matching the
+		// resolution's own platform gate.
+		if (shouldSkipUncEntry(dir, platform)) continue;
 		const shimDir = withoutTrailingSeparator(dir);
 		const shimPath = shimDir + BS + SHIM_NAME;
 		// cmd.exe runs the FIRST codegraph.cmd on PATH, never a later one, so the scan stops at
@@ -276,6 +295,8 @@ let cached: CodegraphShimResolution | undefined;
  * around), and so is a memoized absolute node executable that has vanished, because the
  * shim IF EXIST would now select the bare node while the served entry keeps spawning the
  * removed file.
+ * UNC PATH entries are never probed: a win32-only skip (see shouldSkipUncEntry), because an
+ * unreachable share would otherwise block the process's first resolution on SMB name resolution.
  */
 export function resolveCodegraphShimState(io: ResolveCodegraphIo = defaultIo): CodegraphShimResolution {
 	// A cached entry survives only while both of its spawn targets still exist; a rejection

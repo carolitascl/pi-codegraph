@@ -2,12 +2,17 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, linkSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { liveDaemons, processAlive } from "./codegraph-daemon.ts";
+import { killWindowsTree, type TaskkillSpawn } from "./codegraph-readiness.ts";
 
 /**
  * Pi defaults an MCP server's tools to codemode-only exposure, so a `codegraph` entry in
  * mcp.json is invisible to the model unless the entry carries `"exposure": "direct"`. This
  * module adds that field to an existing `codegraph` entry — never creating an entry, never
  * overwriting a field that is already there, and never touching sibling servers.
+ * The module also owns the session-scoped lifecycle of the `serve --mcp` chain exposure
+ * runs: the chain is recorded when a session starts and stopped — a confirmed
+ * process-tree kill — when the session ends, so it never outlives its session.
  */
 
 /**
@@ -846,4 +851,145 @@ export function ensureDirectExposureInAgentHomes(home: string = homedir(), io: E
 			return { path, outcome: "error" };
 		}
 	});
+}
+
+/**
+ * The `serve --mcp` chain a session runs for its project path: the process tree CodeGraph
+ * leads with one pid (the liftoff node, plus the watchdog child it spawns). The chain is
+ * per-session — it serves one project path — so nothing else depends on it surviving the
+ * session: the study measured exactly such a chain outliving its session by more than 60 s
+ * (F11), the watchdog's PPID-liveness fallback keeping the tree alive after the host stopped
+ * signalling it.
+ */
+export interface SessionServeChain {
+	/** The pid leading the chain's process tree; undefined when the chain is already gone. */
+	pid?: number;
+}
+
+/** The sessions, by their project path, whose `serve --mcp` chains this process recorded: the
+ * session-end stop below signals exactly the ended session's entry, never another session's. */
+const sessionExposureChains = new Set<string>();
+
+/** The process and registry view the session-end stop needs; injectable so tests fake the
+ * serve chains and observe both kill arms off their native platforms. */
+export interface SessionChainTeardownIo {
+	/** The project's live serve chains; the default reads CodeGraph's own daemon registry. */
+	chains?(project: string): SessionServeChain[];
+	/** The platform that picks the kill arm; the default is the host's. */
+	platform?(): NodeJS.Platform;
+	/** The taskkill spawn the confirmed Windows tree kill runs through — the confirmed
+	 * helper's own seam, so a test drives the kill exactly as the helper performs it. */
+	taskkill?: TaskkillSpawn;
+	/** The POSIX arm's group kill for one chain pid; the default is the mechanism the
+	 * readiness runner's platform split already uses, with a bounded gone-proof wait. */
+	posixKill?(pid: number, onSettled: (confirmed: boolean) => void): void;
+}
+
+/** Records the session serving `project` as one whose `serve --mcp` chain must not outlive
+ * it: the session-end stop below signals exactly this entry, keyed by the session's own
+ * project path. */
+export function startSessionExposureChain(project: string): void {
+	try {
+		sessionExposureChains.add(project);
+	} catch {
+		/* fail-open: a session that cannot be recorded simply never gets a stop */
+	}
+}
+
+/** How long the POSIX arm of a session-chain stop waits for the signalled pid to prove
+ * itself gone — the same bound the readiness module's own daemon stop waits. */
+const POSIX_CHAIN_STOP_WAIT_MS = 3_000;
+/** How often that wait re-probes the signalled pid. */
+const POSIX_CHAIN_STOP_POLL_MS = 50;
+
+/** The POSIX arm: signal the chain's whole process group (a detached chain leads one),
+ * falling back to the direct kill, then wait — bounded — for the pid to prove itself gone. */
+function stopPosixChain(pid: number, onSettled: (confirmed: boolean) => void): void {
+	try {
+		process.kill(-pid, "SIGTERM");
+	} catch {
+		try {
+			process.kill(pid, "SIGTERM");
+		} catch {
+			onSettled(true); // no such process: the chain is already gone
+			return;
+		}
+	}
+	const deadline = Date.now() + POSIX_CHAIN_STOP_WAIT_MS;
+	const probe = (): void => {
+		if (!processAlive(pid)) {
+			onSettled(true);
+			return;
+		}
+		if (Date.now() >= deadline) {
+			onSettled(false);
+			return;
+		}
+		const timer = setTimeout(probe, POSIX_CHAIN_STOP_POLL_MS);
+		timer.unref?.();
+	};
+	probe();
+}
+
+/** The outcome of one session-end stop. */
+export interface SessionChainStopOutcome {
+	/** Whether the stop issued a kill for at least one live chain of the ended session. */
+	stopped: boolean;
+	/** Whether every issued kill confirmed its whole tree gone; true when none was issued. */
+	confirmed: boolean;
+}
+
+/**
+ * Stops the `serve --mcp` chain of the session serving `project` — only that session's
+ * chain: the entry is removed before anything is signalled, another session's entry is never
+ * read, and the chains signalled are the ones the ended session's own project runs. The kill
+ * is the confirmed process-tree kill the readiness module already owns — on Windows taskkill
+ * /T /F through {@link killWindowsTree}, whose clean exit is the tree's own confirmation, and
+ * on POSIX the process-group kill the same platform split uses — so a chain member that
+ * ignores a leader-only signal (the F11 watchdog) is taken with its whole tree. The stop is
+ * bounded (the helper's own taskkill bound, the POSIX gone-proof wait) and never rejects: a
+ * teardown that cannot run resolves fail-open instead of throwing into a host that is already
+ * tearing the session down.
+ */
+export async function stopSessionExposureChain(project: string, io: SessionChainTeardownIo = {}): Promise<SessionChainStopOutcome> {
+	// The session ended: its entry goes first, so a repeated stop is a no-op and the ended
+	// session's chain is never signalled twice.
+	const owned = sessionExposureChains.delete(project);
+	const outcome: SessionChainStopOutcome = { stopped: false, confirmed: true };
+	if (!owned) return outcome;
+	try {
+		const chains = (io.chains ?? liveServeChainsFor)(project);
+		const platform = io.platform?.() ?? process.platform;
+		for (const chain of chains) {
+			const pid = chain?.pid;
+			if (pid === undefined) continue;
+			outcome.stopped = true;
+			await new Promise<void>((resolve) => {
+				if (platform === "win32") {
+					killWindowsTree(pid, (confirmed) => {
+						if (!confirmed) outcome.confirmed = false;
+						resolve();
+					}, io.taskkill === undefined ? undefined : { spawn: io.taskkill });
+				} else {
+					(io.posixKill ?? stopPosixChain)(pid, (confirmed) => {
+						if (!confirmed) outcome.confirmed = false;
+						resolve();
+					});
+				}
+			});
+		}
+	} catch {
+		return { stopped: outcome.stopped, confirmed: false };
+	}
+	return outcome;
+}
+
+/** The default chain discovery: the project's live daemons from CodeGraph's own registry —
+ * the `serve --mcp` processes registered for exactly this project path. */
+function liveServeChainsFor(project: string): SessionServeChain[] {
+	try {
+		return liveDaemons(project).map((daemon) => ({ pid: daemon.pid }));
+	} catch {
+		return [];
+	}
 }

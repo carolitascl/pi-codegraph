@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { win32 } from "node:path";
+import { join, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { windowsTaskkillPath } from "./win32-taskkill.ts";
 import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphEntry } from "./codegraph-cli-resolve.ts";
@@ -282,16 +283,59 @@ export async function installedCodegraphVersion(exec: BoundedExec = defaultExec)
 	return parseCodegraphVersion(result.stdout);
 }
 
-/** The process-lifetime memo of the registry lookup: one npm view per process, successes only
- * (a failed lookup is retried by the next process, and the once-per-process update check makes
- * even that rare). */
+/** How long the cached registry latest from the installed CLI stays authoritative: the same
+ * 24-hour window its own update check keeps, so a session started inside it never pays the
+ * registry round trip — and one started outside it probes exactly as before. */
+const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** The registry-latest record the installed CLI maintains at homedir() +
+ * ".codegraph/update-check.json": lastAttemptAt/lastSuccessAt in epoch ms, latest a
+ * "v"-prefixed version. Read strictly read-only here — the CLI owns every write — and it is
+ * only ever an answer: absent, unparseable, wrong-shaped, or stale is no answer at all, and
+ * the registry decides instead. */
+function cachedCodegraphLatest(home: string): string | undefined {
+	try {
+		const raw: unknown = JSON.parse(readFileSync(join(home, ".codegraph", "update-check.json"), "utf8"));
+		if (typeof raw !== "object" || raw === null) return undefined;
+		const record = raw as { lastAttemptAt?: unknown; latest?: unknown };
+		if (typeof record.lastAttemptAt !== "number" || !Number.isFinite(record.lastAttemptAt)) return undefined;
+		if (Date.now() - record.lastAttemptAt >= UPDATE_CHECK_TTL_MS) return undefined;
+		if (typeof record.latest !== "string") return undefined;
+		// The CLI stamps a "v" prefix ("v1.6.4"); the same parse applied to npm view output
+		// normalizes it to the bare identifier and rejects anything unspellable — a cached
+		// value that cannot be a version is a stale cache, never a guess.
+		return parseCodegraphVersion(record.latest);
+	} catch {
+		return undefined;
+	}
+}
+
+/** The process-lifetime memo of the registry lookup: one answer per process, successes only —
+ * from the network or a fresh CLI update-check record alike (a failed lookup is retried
+ * by the next process, and the once-per-process update check makes even that rare). */
 let latestMemo: string | undefined;
 
-/** The latest published version from the npm registry, cached for the process lifetime. Any
- * failure — offline registry, unparseable output — is undefined, and the caller's whole update
- * check skips (fail-open): a missing answer never blocks readiness or updates anything. */
-export async function latestCodegraphVersion(exec: BoundedExec = defaultExec, platform: NodeJS.Platform = process.platform): Promise<string | undefined> {
+/** The latest published version from the npm registry, answered without the network whenever
+ * the answer is already known: the installed CLI maintains its own update-check record at
+ * homedir() + ".codegraph/update-check.json", and a record whose lastAttemptAt is inside the
+ * 24-hour TTL serves its cached "latest" here — read-only, the CLI owns every write. Only a
+ * missing, unparseable, or stale record runs `npm view` exactly as before, and PI_OFFLINE="1"
+ * skips the network entirely. Any failure — offline registry, unparseable output — is
+ * undefined, and the caller's whole update check skips (fail-open): a missing answer never
+ * blocks readiness or updates anything. */
+export async function latestCodegraphVersion(exec: BoundedExec = defaultExec, platform: NodeJS.Platform = process.platform, home: string = homedir()): Promise<string | undefined> {
 	if (latestMemo !== undefined) return latestMemo;
+	// Offline is a hard no on the network, and a lookup that cannot run is no answer at all:
+	// undefined — the same fail-open shape as an unreachable registry.
+	if (process.env.PI_OFFLINE === "1") return undefined;
+	// A fresh CLI update-check record answers inside its TTL: one tiny file read replaces the
+	// registry round trip (the session-start budget's ~0.8s network hit), and a hit memoizes
+	// for the process exactly like a registry answer.
+	const cached = cachedCodegraphLatest(home);
+	if (cached !== undefined) {
+		latestMemo = cached;
+		return cached;
+	}
 	const result = await exec(npmCommand(platform), ["view", CODEGRAPH_PACKAGE, "version"], NPM_VIEW_TIMEOUT_MS);
 	if (!result.ok) return undefined;
 	const version = parseCodegraphVersion(result.stdout.trim());
@@ -540,7 +584,7 @@ export async function runCodegraphUpdateCheck(exec: BoundedExec = defaultExec, o
 		if (now !== undefined && now !== pendingUpdateFrom) {
 			const from = pendingUpdateFrom;
 			pendingUpdateFrom = undefined;
-			const latest = await latestCodegraphVersion(exec, platform);
+			const latest = await latestCodegraphVersion(exec, platform, home);
 			if (latest === undefined || now === latest) return { ran: true, version: from, from, to: now };
 			return { ran: true, version: from, from, to: now, reason: `the deferred update settled at ${now}, not the registry latest ${latest}` };
 		}
@@ -554,7 +598,7 @@ export async function runCodegraphUpdateCheck(exec: BoundedExec = defaultExec, o
 	}
 	const installed = await installedCodegraphVersion(exec);
 	if (installed === undefined) return { ran: false, reason: "the running codegraph version is unavailable; the update check was skipped" };
-	const latest = await latestCodegraphVersion(exec, platform);
+	const latest = await latestCodegraphVersion(exec, platform, home);
 	if (latest === undefined) return { ran: false, version: installed, reason: "the npm registry latest for codegraph is unavailable; the update check was skipped" };
 	if (!codegraphVersionDiffers(installed, latest)) return { ran: false, version: installed };
 	const detected = await detectCodegraphInstallSource(exec, { platform, home });
@@ -665,7 +709,7 @@ export interface InstallOutcome {
  * the check settles on a confirmed failure, so a later startup retries instead of inheriting it. */
 let installMemo: Promise<InstallOutcome> | undefined;
 
-export function ensureCodegraphInstalled(exec: BoundedExec = defaultExec, opts: { platform?: NodeJS.Platform } = {}): Promise<InstallOutcome> {
+export function ensureCodegraphInstalled(exec: BoundedExec = defaultExec, opts: { platform?: NodeJS.Platform; home?: string } = {}): Promise<InstallOutcome> {
 	if (installMemo === undefined) {
 		installMemo = runCodegraphInstallCheck(exec, opts).then((outcome) => {
 			// A confirmed install stays memoized: every later readiness pass in this process shares
@@ -683,15 +727,16 @@ export function ensureCodegraphInstalled(exec: BoundedExec = defaultExec, opts: 
 	return installMemo;
 }
 
-async function runCodegraphInstallCheck(exec: BoundedExec, opts: { platform?: NodeJS.Platform }): Promise<InstallOutcome> {
+async function runCodegraphInstallCheck(exec: BoundedExec, opts: { platform?: NodeJS.Platform; home?: string }): Promise<InstallOutcome> {
 	const platform = opts.platform ?? process.platform;
+	const home = opts.home ?? homedir();
 	const located = platform === "win32"
 		? await exec("where.exe", ["codegraph"], VERSION_TIMEOUT_MS)
 		: await exec("which", ["codegraph"], VERSION_TIMEOUT_MS);
 	if (located.ok) return { installed: true };
 	// Pin the exact version when the registry probe knows it (the shared, memoized lookup):
 	// a dist-tag spec resolves through the manager's metadata cache, which can be stale.
-	const latest = await latestCodegraphVersion(exec, platform);
+	const latest = await latestCodegraphVersion(exec, platform, home);
 	const spec = latest !== undefined ? `${CODEGRAPH_PACKAGE}@${latest}` : `${CODEGRAPH_PACKAGE}@latest`;
 	for (const manager of ["bun", "npm", "pnpm"] as const) {
 		const command = manager === "npm" ? npmCommand(platform) : manager === "pnpm" ? await resolvePnpmCommand(exec, platform) : manager;

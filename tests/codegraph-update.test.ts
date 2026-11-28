@@ -32,6 +32,22 @@ const BS = String.fromCharCode(92);
 const ok = (stdout: string, stderr = ""): ExecResult => ({ ok: true, stdout, stderr });
 const fail = (stderr = "failed"): ExecResult => ({ ok: false, stdout: "", stderr });
 
+/** A home whose update-check cache provably cannot exist: the machine's real
+ * ~/.codegraph/update-check.json belongs to the installed CLI and refreshes on its own
+ * schedule, so every test that reaches the registry lookup points here instead of at the
+ * real homedir and stays hermetic whatever the CLI's own record happens to say today. */
+const NO_CACHE_HOME = join(tmpdir(), "codegraph-update-test-no-cache-home");
+
+/** Writes one update-check cache record exactly the way the installed CLI spells it —
+ * epoch-ms lastAttemptAt/lastSuccessAt, a "v"-prefixed latest — and returns the bytes it
+ * wrote, so the read-only contract can be asserted against them. */
+function writeUpdateCheckCache(home: string, lastAttemptAt: number, latest: string): string {
+	const file = join(home, ".codegraph", "update-check.json");
+	mkdirSync(join(home, ".codegraph"), { recursive: true });
+	writeFileSync(file, JSON.stringify({ lastAttemptAt, lastSuccessAt: lastAttemptAt, latest }));
+	return readFileSync(file, "utf8");
+}
+
 /** One scripted BoundedExec: every call is recorded and answered by the handler; an undefined
  * answer fails the call, so a test that does not expect an exec observes it loudly. A handler
  * may return a promise to hold a call open (concurrency fixtures gate it on their own signal). */
@@ -92,13 +108,13 @@ test("latestCodegraphVersion: npm view output parsed, cached for the process, ca
 			return undefined;
 		},
 	});
-	assert.equal(await latestCodegraphVersion(exec, "darwin"), "1.6.5");
-	assert.equal(await latestCodegraphVersion(exec, "darwin"), "1.6.5", "the second call is served from the process cache");
+	assert.equal(await latestCodegraphVersion(exec, "darwin", NO_CACHE_HOME), "1.6.5");
+	assert.equal(await latestCodegraphVersion(exec, "darwin", NO_CACHE_HOME), "1.6.5", "the second call is served from the process cache");
 	assert.equal(viewCount, 1);
 	assert.deepEqual(calls, [{ command: "npm", args: ["view", CODEGRAPH_PACKAGE, "version"], timeoutMs: NPM_VIEW_TIMEOUT_MS }]);
 
 	clearCodegraphUpdateCaches();
-	assert.equal(await latestCodegraphVersion(exec, "darwin"), "1.6.5");
+	assert.equal(await latestCodegraphVersion(exec, "darwin", NO_CACHE_HOME), "1.6.5");
 	assert.equal(viewCount, 2, "the cleared cache makes the next call probe again");
 });
 
@@ -108,13 +124,87 @@ test("latestCodegraphVersion: a failed lookup is undefined and never cached as f
 	const { exec } = execByFirstArg({
 		npm: () => (failing ? fail("ENOTFOUND registry") : ok("1.6.5\n")),
 	});
-	assert.equal(await latestCodegraphVersion(exec, "darwin"), undefined, "an offline registry lookup is undefined: the check skips");
+	assert.equal(await latestCodegraphVersion(exec, "darwin", NO_CACHE_HOME), undefined, "an offline registry lookup is undefined: the check skips");
 	failing = false;
-	assert.equal(await latestCodegraphVersion(exec, "darwin"), "1.6.5", "a failure is not memoized: the next lookup can succeed");
+	assert.equal(await latestCodegraphVersion(exec, "darwin", NO_CACHE_HOME), "1.6.5", "a failure is not memoized: the next lookup can succeed");
 
 	clearCodegraphUpdateCaches();
 	const unparseable = execByFirstArg({ npm: () => ok("latest: soon") });
-	assert.equal(await latestCodegraphVersion(unparseable.exec, "darwin"), undefined, "registry output without a triple is not a version");
+	assert.equal(await latestCodegraphVersion(unparseable.exec, "darwin", NO_CACHE_HOME), undefined, "registry output without a triple is not a version");
+});
+
+test("latestCodegraphVersion: a fresh update-check cache serves with zero npm view, a stale one probes once, PI_OFFLINE skips the network", async () => {
+	const scratch = mkdtempSync(join(tmpdir(), "codegraph-update-check-"));
+	const day = 24 * 60 * 60 * 1000;
+	try {
+		// No cache file exists yet, so PI_OFFLINE is the only input: the network is never
+		// reached and the check fails open exactly like an unreachable registry.
+		clearCodegraphUpdateCaches();
+		let offlineViews = 0;
+		const offline = execByFirstArg({
+			codegraph: () => ok("codegraph 1.6.3"),
+			npm: (args) => {
+				if (args[0] !== "view") return undefined;
+				offlineViews += 1;
+				return ok("1.6.5");
+			},
+			which: () => ok(`${scratch}/.bun/bin/codegraph`),
+			bun: () => ok(""),
+		});
+		const priorOffline = process.env.PI_OFFLINE;
+		process.env.PI_OFFLINE = "1";
+		try {
+			const check = await runCodegraphUpdateCheck(offline.exec, { platform: "darwin", home: scratch });
+			assert.equal(offlineViews, 0, "PI_OFFLINE never reaches npm view");
+			assert.equal(check.ran, false, "an offline lookup is no answer: the update check skips, fail-open");
+			assert.equal(check.version, "1.6.3");
+			assert.match(check.reason ?? "", /registry latest/);
+		} finally {
+			if (priorOffline === undefined) delete process.env.PI_OFFLINE;
+			else process.env.PI_OFFLINE = priorOffline;
+		}
+
+		// A fresh record whose latest is newer than the local binary: the cache is the whole
+		// answer — zero npm view — and the check runs on the cached latest, "v" prefix and all.
+		clearCodegraphUpdateCaches();
+		const before = writeUpdateCheckCache(scratch, Date.now(), "v1.6.4");
+		let binary = "codegraph 1.6.3";
+		let freshViews = 0;
+		const fresh = execByFirstArg({
+			codegraph: () => ok(binary),
+			npm: (args) => {
+				if (args[0] !== "view") return undefined;
+				freshViews += 1;
+				return ok("9.9.9");
+			},
+			which: () => ok(`${scratch}/.bun/bin/codegraph`),
+			bun: () => {
+				binary = "codegraph 1.6.4";
+				return ok("");
+			},
+		});
+		const check = await runCodegraphUpdateCheck(fresh.exec, { platform: "darwin", home: scratch });
+		assert.equal(freshViews, 0, "a fresh cache serves the latest: the registry round trip never runs");
+		assert.deepEqual(check, { ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" }, "the check updates to the cached latest, v prefix normalized");
+		assert.equal(readFileSync(join(scratch, ".codegraph", "update-check.json"), "utf8"), before, "the cache is strictly read-only: the CLI owns every write");
+
+		// A record past the TTL: exactly one npm view, and its answer supersedes the stale value.
+		clearCodegraphUpdateCaches();
+		writeUpdateCheckCache(scratch, Date.now() - day - 60 * 60 * 1000, "v0.0.1");
+		let staleViews = 0;
+		const stale = execByFirstArg({
+			npm: (args) => {
+				if (args[0] !== "view") return undefined;
+				staleViews += 1;
+				return ok("1.6.5");
+			},
+		});
+		assert.equal(await latestCodegraphVersion(stale.exec, "darwin", scratch), "1.6.5", "the registry answer supersedes the stale cached value");
+		assert.equal(staleViews, 1, "a stale cache probes the registry exactly once");
+	} finally {
+		clearCodegraphUpdateCaches();
+		rmSync(scratch, { recursive: true, force: true });
+	}
 });
 
 test("codegraphVersionDiffers: numeric triple compare; anything but an exact match updates, garbage never does", () => {
@@ -316,7 +406,7 @@ test("runCodegraphUpdateCheck: equal versions mean no update and zero update exe
 		npm: (args) => (args[0] === "view" ? ok("1.6.4\n") : undefined),
 		bun: () => ok(""),
 	});
-	const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home: homedir() });
+	const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.deepEqual(check, { ran: false, version: "1.6.4" });
 	assert.deepEqual(calls.map((call) => call.command), ["codegraph", "npm"], "the probes ran, no update did");
 });
@@ -324,7 +414,7 @@ test("runCodegraphUpdateCheck: equal versions mean no update and zero update exe
 test("runCodegraphUpdateCheck: an unavailable running-binary version skips the whole check", async () => {
 	clearCodegraphUpdateCaches();
 	const { exec, calls } = execByFirstArg({ codegraph: () => fail("ENOENT") });
-	const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home: homedir() });
+	const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(check.ran, false);
 	assert.equal(check.version, undefined);
 	assert.match(check.reason ?? "", /version/i);
@@ -337,7 +427,7 @@ test("runCodegraphUpdateCheck: a registry failure fails open with the running ve
 		codegraph: () => ok("1.6.3\n"),
 		npm: () => fail("ENOTFOUND"),
 	});
-	const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home: homedir() });
+	const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.deepEqual(check, { ran: false, version: "1.6.3", reason: check.reason });
 	assert.match(check.reason ?? "", /npm view|registry|latest/i);
 });
@@ -420,7 +510,7 @@ test("runCodegraphUpdateCheck: a stale binary on an unknown source never updates
 		npm: (args) => (args[0] === "view" ? ok("1.6.4\n") : undefined),
 		which: () => ok("/snap/bin/codegraph\n"),
 	});
-	const check = await runCodegraphUpdateCheck(exec, { platform: "linux", home: homedir() });
+	const check = await runCodegraphUpdateCheck(exec, { platform: "linux", home: NO_CACHE_HOME });
 	assert.equal(check.ran, false);
 	assert.equal(check.version, "1.6.3");
 	assert.match(check.reason ?? "", /unknown/i);
@@ -487,13 +577,13 @@ test("ensureCodegraphLatest: the check runs once per process until the cache is 
 		},
 		npm: (args) => (args[0] === "view" ? ok("1.6.4\n") : undefined),
 	});
-	const first = await ensureCodegraphLatest(exec, { platform: "darwin", home: homedir() });
-	const second = await ensureCodegraphLatest(exec, { platform: "darwin", home: homedir() });
+	const first = await ensureCodegraphLatest(exec, { platform: "darwin", home: NO_CACHE_HOME });
+	const second = await ensureCodegraphLatest(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(first, second, "the memoized outcome object is shared");
 	assert.equal(probes, 1, "one codegraph --version probe serves the whole process");
 
 	clearCodegraphUpdateCaches();
-	await ensureCodegraphLatest(exec, { platform: "darwin", home: homedir() });
+	await ensureCodegraphLatest(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(probes, 2, "the cleared memo re-runs the check");
 });
 
@@ -502,7 +592,7 @@ test("ensureCodegraphLatest: a rejecting exec never rejects the check", async ()
 	const exec: BoundedExec = async () => {
 		throw new Error("exec exploded");
 	};
-	const check = await ensureCodegraphLatest(exec, { platform: "darwin", home: homedir() });
+	const check = await ensureCodegraphLatest(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(check.ran, false);
 	assert.equal(check.version, undefined);
 });
@@ -605,7 +695,7 @@ test("defaultExec: on darwin a launcher without its platform bundle keeps the la
 
 test("ensureCodegraphInstalled: an installed shim installs nothing", async () => {
 	const { exec, calls } = execByFirstArg({ which: () => ok("/Users/tester/.bun/bin/codegraph\n") });
-	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin" }), { installed: true });
+	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME }), { installed: true });
 	assert.deepEqual(calls.map((call) => call.command), ["which"]);
 });
 
@@ -630,7 +720,7 @@ test("ensureCodegraphInstalled: a missing codegraph installs through the first a
 		npm: (args) => (args[0] === "view" ? ok("1.6.5\n") : undefined),
 		bun: (args) => (args[0] === "--version" ? ok("1.x") : args[0] === "add" ? ok("installed") : undefined),
 	});
-	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin" }), { installed: true, via: "bun" });
+	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME }), { installed: true, via: "bun" });
 	assert.deepEqual(calls, [
 		{ command: "which", args: ["codegraph"], timeoutMs: VERSION_TIMEOUT_MS },
 		{ command: "npm", args: ["view", CODEGRAPH_PACKAGE, "version"], timeoutMs: NPM_VIEW_TIMEOUT_MS },
@@ -646,7 +736,7 @@ test("ensureCodegraphInstalled: bun missing falls to npm; win32 spells npm.cmd",
 		"npm.cmd": (args) => (args[0] === "view" ? ok("1.6.4\n") : args[0] === "--version" ? ok("10.x") : args[0] === "install" ? ok("installed") : undefined),
 		bun: () => fail("ENOENT"),
 	});
-	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "win32" }), { installed: true, via: "npm" });
+	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "win32", home: NO_CACHE_HOME }), { installed: true, via: "npm" });
 	assert.deepEqual(calls.map((call) => call.command), ["where.exe", "npm.cmd", "bun", "npm.cmd", "npm.cmd"]);
 });
 
@@ -657,11 +747,11 @@ test("ensureCodegraphInstalled: a failed install falls through; no manager means
 		npm: (args) => (args[0] === "view" ? ok("1.6.4\n") : args[0] === "--version" ? ok("10.x") : ok("installed")),
 		bun: (args) => (args[0] === "--version" ? ok("1.x") : fail("EACCES")),
 	});
-	assert.deepEqual(await ensureCodegraphInstalled(fell.exec, { platform: "darwin" }), { installed: true, via: "npm" });
+	assert.deepEqual(await ensureCodegraphInstalled(fell.exec, { platform: "darwin", home: NO_CACHE_HOME }), { installed: true, via: "npm" });
 	// A confirmed install is this process's answer (S3): the no-manager scenario is a fresh process.
 	clearCodegraphUpdateCaches();
 	const none = execByFirstArg({ which: () => fail("not found"), npm: () => fail("x"), bun: () => fail("x"), pnpm: () => fail("x") });
-	const outcome = await ensureCodegraphInstalled(none.exec, { platform: "darwin" });
+	const outcome = await ensureCodegraphInstalled(none.exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(outcome.installed, false);
 	assert.match(outcome.reason ?? "", /no available package manager/);
 });
@@ -673,7 +763,7 @@ test("ensureCodegraphInstalled: an unconfirmed teardown stops the manager fall-t
 		npm: (args) => (args[0] === "view" ? ok("1.6.4\n") : undefined),
 		bun: (args) => (args[0] === "--version" ? ok("1.x") : { ...fail("timed out"), teardownUnconfirmed: true }),
 	});
-	const outcome = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const outcome = await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(outcome.installed, false);
 	assert.match(outcome.reason ?? "", /could not be confirmed/, "the reason names the surviving process tree");
 	assert.deepEqual(calls.map((call) => call.command), ["which", "npm", "bun", "bun"], "no second manager may start beside a possibly-surviving install");
@@ -702,8 +792,8 @@ test("ensureCodegraphInstalled: one in-flight fresh install is shared across con
 			return undefined;
 		},
 	});
-	const first = ensureCodegraphInstalled(exec, { platform: "darwin" });
-	const second = ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const first = ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
+	const second = ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	await new Promise((resolve) => setImmediate(resolve));
 	for (const release of releases) release();
 	assert.deepEqual(await first, { installed: true, via: "bun" });
@@ -711,7 +801,7 @@ test("ensureCodegraphInstalled: one in-flight fresh install is shared across con
 	assert.equal(addCalls, 1, "one global install serves every concurrent readiness pass");
 	// The confirmed install is this process's answer (S3): a later pass shares it and spawns
 	// nothing — no second `which`, and never a second install.
-	assert.equal(await ensureCodegraphInstalled(exec, { platform: "darwin" }), await first, "a confirmed install is memoized: the next pass shares it instead of re-probing PATH");
+	assert.equal(await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME }), await first, "a confirmed install is memoized: the next pass shares it instead of re-probing PATH");
 	assert.equal(addCalls, 1, "one global install serves the whole process");
 	clearCodegraphUpdateCaches();
 });
@@ -723,7 +813,7 @@ test("ensureCodegraphInstalled: a prerelease registry latest keeps its suffix in
 		npm: (args) => (args[0] === "view" ? ok("1.6.5-rc.1\n") : undefined),
 		bun: (args) => (args[0] === "--version" ? ok("1.x") : args[0] === "add" ? ok("installed") : undefined),
 	});
-	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin" }), { installed: true, via: "bun" });
+	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME }), { installed: true, via: "bun" });
 	assert.deepEqual(calls[3]?.args, ["add", "-g", `${CODEGRAPH_PACKAGE}@1.6.5-rc.1`], "the spec pins the exact prerelease, suffix included");
 });
 
@@ -814,7 +904,7 @@ test("ensureCodegraphInstalled: a native win32 pnpm executable installs through 
 		bun: () => fail("ENOENT"),
 		[native]: (args) => (args[0] === "--version" ? ok("9.x") : args[0] === "add" ? ok("installed") : undefined),
 	});
-	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "win32" }), { installed: true, via: "pnpm" });
+	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "win32", home: NO_CACHE_HOME }), { installed: true, via: "pnpm" });
 	const addCall = calls.find((call) => call.args[0] === "add");
 	assert.equal(addCall?.command, native, "the fresh install runs the native entry, never a forced .cmd");
 });
@@ -854,10 +944,10 @@ test("ensureCodegraphInstalled: an unconfirmed teardown fences every later pass 
 		npm: (args) => (args[0] === "view" ? ok("1.6.4\n") : undefined),
 		bun: (args) => (args[0] === "--version" ? ok("1.x") : { ...fail("timed out"), teardownUnconfirmed: true }),
 	});
-	const first = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const first = await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(first.installed, false);
 	assert.equal(first.teardownUnconfirmed, true, "the outcome carries the flag callers fence installs and updates on");
-	const second = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const second = await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(second, first, "the fenced outcome is shared, never retried beside a possibly-surviving installer");
 	assert.equal(probes, 1, "no later pass starts a new install attempt");
 	clearCodegraphUpdateCaches();
@@ -875,10 +965,10 @@ test("ensureCodegraphInstalled: an ordinary confirmed failure keeps the retry pa
 		bun: () => fail("ENOENT"),
 		pnpm: () => fail("ENOENT"),
 	});
-	const first = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const first = await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(first.installed, false);
 	assert.equal(first.teardownUnconfirmed, undefined, "an ordinary failure carries no fence flag");
-	const second = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const second = await ensureCodegraphInstalled(exec, { platform: "darwin", home: NO_CACHE_HOME });
 	assert.equal(second.installed, false);
 	assert.equal(probes, 2, "a confirmed failure retries on the next pass");
 	clearCodegraphUpdateCaches();
