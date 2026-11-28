@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, linkSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { liveDaemons, processAlive } from "./codegraph-daemon.ts";
+import { processAlive } from "./codegraph-daemon.ts";
 import { killWindowsTree, type TaskkillSpawn } from "./codegraph-readiness.ts";
 
 /**
@@ -866,14 +866,16 @@ export interface SessionServeChain {
 	pid?: number;
 }
 
-/** The sessions, by their project path, whose `serve --mcp` chains this process recorded: the
- * session-end stop below signals exactly the ended session's entry, never another session's. */
-const sessionExposureChains = new Set<string>();
+/** The `serve --mcp` chains this process's sessions started, by project path, oldest first: the
+ * session-end stop below signals exactly the ended session's own chain, never another's. */
+const sessionExposureChains = new Map<string, number[]>();
 
 /** The process and registry view the session-end stop needs; injectable so tests fake the
  * serve chains and observe both kill arms off their native platforms. */
 export interface SessionChainTeardownIo {
-	/** The project's live serve chains; the default reads CodeGraph's own daemon registry. */
+	/** The project's live registered daemons as CodeGraph's daemon registry lists them. Never
+	 * read by a stop — a chain found there is never provably the ended session's own — it remains
+	 * only as the seam the suite uses to prove that. */
 	chains?(project: string): SessionServeChain[];
 	/** The platform that picks the kill arm; the default is the host's. */
 	platform?(): NodeJS.Platform;
@@ -885,14 +887,28 @@ export interface SessionChainTeardownIo {
 	posixKill?(pid: number, onSettled: (confirmed: boolean) => void): void;
 }
 
-/** Records the session serving `project` as one whose `serve --mcp` chain must not outlive
- * it: the session-end stop below signals exactly this entry, keyed by the session's own
- * project path. */
-export function startSessionExposureChain(project: string): void {
+/** The spawn site of a session's `serve --mcp` chain; injectable so tests start fake chains. */
+export interface SessionChainStartIo {
+	/** Starts the session's chain for `project` and returns the child it spawned — the one
+	 * process the session-end stop may signal. There is no default on purpose: Pi's own MCP
+	 * client spawns the session's `codegraph serve --mcp` chain from mcp.json and exposes no
+	 * pid, so this extension never holds that child. The daemon registry is no stand-in for the
+	 * missing pid: it also lists the shared warm-up daemon and other sessions' chains. */
+	start?(project: string): SessionServeChain | undefined;
+}
+
+/** Records the `serve --mcp` chain the session serving `project` started — only when its
+ * start seam returns the child it spawned. A session that started no chain owns nothing, so
+ * the session-end stop below never signals anything on that session's behalf. */
+export function startSessionExposureChain(project: string, io: SessionChainStartIo = {}): void {
 	try {
-		sessionExposureChains.add(project);
+		const pid = io.start?.(project)?.pid;
+		if (pid === undefined) return;
+		const owned = sessionExposureChains.get(project) ?? [];
+		owned.push(pid);
+		sessionExposureChains.set(project, owned);
 	} catch {
-		/* fail-open: a session that cannot be recorded simply never gets a stop */
+		/* fail-open: a chain that cannot be recorded simply never gets a stop */
 	}
 }
 
@@ -933,16 +949,16 @@ function stopPosixChain(pid: number, onSettled: (confirmed: boolean) => void): v
 
 /** The outcome of one session-end stop. */
 export interface SessionChainStopOutcome {
-	/** Whether the stop issued a kill for at least one live chain of the ended session. */
+	/** Whether the stop issued a kill for the ended session's recorded chain. */
 	stopped: boolean;
 	/** Whether every issued kill confirmed its whole tree gone; true when none was issued. */
 	confirmed: boolean;
 }
 
 /**
- * Stops the `serve --mcp` chain of the session serving `project` — only that session's
- * chain: the entry is removed before anything is signalled, another session's entry is never
- * read, and the chains signalled are the ones the ended session's own project runs. The kill
+ * Stops the `serve --mcp` chain the ended session serving `project` started — only that
+ * chain, taken from the record before anything is signalled, so a repeated stop is a no-op
+ * and nothing merely found for the project path is ever a kill target. The kill
  * is the confirmed process-tree kill the readiness module already owns — on Windows taskkill
  * /T /F through {@link killWindowsTree}, whose clean exit is the tree's own confirmation, and
  * on POSIX the process-group kill the same platform split uses — so a chain member that
@@ -952,44 +968,30 @@ export interface SessionChainStopOutcome {
  * tearing the session down.
  */
 export async function stopSessionExposureChain(project: string, io: SessionChainTeardownIo = {}): Promise<SessionChainStopOutcome> {
-	// The session ended: its entry goes first, so a repeated stop is a no-op and the ended
-	// session's chain is never signalled twice.
-	const owned = sessionExposureChains.delete(project);
-	const outcome: SessionChainStopOutcome = { stopped: false, confirmed: true };
-	if (!owned) return outcome;
+	// The session ended: its entry — the oldest this process recorded for the project, the
+	// order the runtime ends sessions in — goes first, so a repeated stop is a no-op.
+	const owned = sessionExposureChains.get(project) ?? [];
+	const pid = owned.shift();
+	if (owned.length === 0) sessionExposureChains.delete(project);
+	const outcome: SessionChainStopOutcome = { stopped: pid !== undefined, confirmed: true };
+	if (pid === undefined) return outcome;
 	try {
-		const chains = (io.chains ?? liveServeChainsFor)(project);
 		const platform = io.platform?.() ?? process.platform;
-		for (const chain of chains) {
-			const pid = chain?.pid;
-			if (pid === undefined) continue;
-			outcome.stopped = true;
-			await new Promise<void>((resolve) => {
-				if (platform === "win32") {
-					killWindowsTree(pid, (confirmed) => {
-						if (!confirmed) outcome.confirmed = false;
-						resolve();
-					}, io.taskkill === undefined ? undefined : { spawn: io.taskkill });
-				} else {
-					(io.posixKill ?? stopPosixChain)(pid, (confirmed) => {
-						if (!confirmed) outcome.confirmed = false;
-						resolve();
-					});
-				}
-			});
-		}
+		await new Promise<void>((resolve) => {
+			if (platform === "win32") {
+				killWindowsTree(pid, (confirmed) => {
+					if (!confirmed) outcome.confirmed = false;
+					resolve();
+				}, io.taskkill === undefined ? undefined : { spawn: io.taskkill });
+			} else {
+				(io.posixKill ?? stopPosixChain)(pid, (confirmed) => {
+					if (!confirmed) outcome.confirmed = false;
+					resolve();
+				});
+			}
+		});
 	} catch {
 		return { stopped: outcome.stopped, confirmed: false };
 	}
 	return outcome;
-}
-
-/** The default chain discovery: the project's live daemons from CodeGraph's own registry —
- * the `serve --mcp` processes registered for exactly this project path. */
-function liveServeChainsFor(project: string): SessionServeChain[] {
-	try {
-		return liveDaemons(project).map((daemon) => ({ pid: daemon.pid }));
-	} catch {
-		return [];
-	}
 }

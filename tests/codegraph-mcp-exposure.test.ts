@@ -21,6 +21,7 @@ import {
 	type AtomicFileIo,
 	type EnsureExposureIo,
 	type PublishHooks,
+	type SessionChainTeardownIo,
 	type SessionServeChain,
 } from "../src/lib/codegraph-mcp-exposure.ts";
 import type { TaskkillSpawn } from "../src/lib/codegraph-readiness.ts";
@@ -1166,6 +1167,26 @@ test("ensureDirectExposure: a takeover injected after the staging refuses the pu
 	assert.deepEqual(readdirSync(dir).sort(), [".mcp.json.lock", "mcp.json"], "the abandoned replacement leaves no temporary or claim files");
 });
 
+/** The seams a session-end stop is observed through: a taskkill stand-in that records each
+ * pid it is asked to kill and exits cleanly — the helper's own confirmation that the whole
+ * tree was taken — beside a daemon-registry view listing `registered` that counts every read. */
+function stopSeams(registered: number[]): { io: SessionChainTeardownIo; killed: () => string[]; consulted: () => number } {
+	const killed: string[] = [];
+	let consulted = 0;
+	const taskkill: TaskkillSpawn = (_file, args) => {
+		killed.push(args[1]!);
+		const child = new EventEmitter() as unknown as ChildProcess;
+		child.unref = () => {};
+		queueMicrotask(() => child.emit("exit", 0));
+		return child;
+	};
+	const chains = (): SessionServeChain[] => {
+		consulted += 1;
+		return registered.map((pid) => ({ pid }));
+	};
+	return { io: { chains, platform: () => "win32", taskkill }, killed: () => killed, consulted: () => consulted };
+}
+
 test("stopSessionExposureChain: ending a session stops only its own serve chain, with a confirmed tree kill", async () => {
 	// F11: one serve --mcp chain per session, keyed by the session project path, and the
 	// chain must not outlive the session that started it. The fake serve processes stand in
@@ -1175,7 +1196,8 @@ test("stopSessionExposureChain: ending a session stops only its own serve chain,
 		["/proj/a", [{ pid: 9076 }]],
 		["/proj/b", [{ pid: 7712 }]],
 	]);
-	const discovery = (project: string): SessionServeChain[] => chains.get(project) ?? [];
+	// Each session's spawn site: a session owns exactly the child its start returned.
+	const start = (project: string): SessionServeChain | undefined => chains.get(project)?.[0];
 	const taskkillArgs: string[][] = [];
 	// A taskkill stand-in that records its invocation and exits cleanly: the clean exit is
 	// the helper's own confirmation that the whole tree was taken.
@@ -1186,10 +1208,9 @@ test("stopSessionExposureChain: ending a session stops only its own serve chain,
 		queueMicrotask(() => child.emit("exit", 0));
 		return child;
 	};
-	startSessionExposureChain("/proj/a");
-	startSessionExposureChain("/proj/b");
+	startSessionExposureChain("/proj/a", { start });
+	startSessionExposureChain("/proj/b", { start });
 	const ended = await stopSessionExposureChain("/proj/a", {
-		chains: discovery,
 		platform: () => "win32",
 		taskkill: confirmedTaskkill,
 	});
@@ -1197,10 +1218,9 @@ test("stopSessionExposureChain: ending a session stops only its own serve chain,
 	assert.equal(ended.confirmed, true, "the kill confirmed the whole tree gone");
 	assert.deepEqual(taskkillArgs, [["/pid", "9076", "/T", "/F"]], "the confirmed tree kill was issued for the ended session chain alone");
 	// POSIX: the same stop call runs, through the platform-split kill arm.
-	startSessionExposureChain("/proj/a");
+	startSessionExposureChain("/proj/a", { start });
 	const posixKills: number[] = [];
 	const posixEnded = await stopSessionExposureChain("/proj/a", {
-		chains: discovery,
 		platform: () => "linux",
 		posixKill: (pid, onSettled) => {
 			posixKills.push(pid);
@@ -1211,7 +1231,6 @@ test("stopSessionExposureChain: ending a session stops only its own serve chain,
 	assert.equal(posixEnded.confirmed, true, "the POSIX arm settles the same stop call");
 	// The second session chain was untouched by the first session end.
 	const secondEnded = await stopSessionExposureChain("/proj/b", {
-		chains: discovery,
 		platform: () => "win32",
 		taskkill: confirmedTaskkill,
 	});
@@ -1219,10 +1238,50 @@ test("stopSessionExposureChain: ending a session stops only its own serve chain,
 	assert.deepEqual(taskkillArgs, [["/pid", "9076", "/T", "/F"], ["/pid", "7712", "/T", "/F"]], "the second session chain is signalled only by its own end");
 	// A session that never started a chain stops nothing.
 	const unknown = await stopSessionExposureChain("/proj/none", {
-		chains: discovery,
 		platform: () => "win32",
 		taskkill: confirmedTaskkill,
 	});
 	assert.equal(unknown.stopped, false, "a session without a recorded chain issues no kill");
 	assert.equal(taskkillArgs.length, 2, "no further taskkill ran");
+});
+
+test("stopSessionExposureChain: a session end stops only the chain that session started, never the project's warm-up daemon or another session's chain", async () => {
+	// The registry lists every serve process for the project: the shared warm-up daemon, which
+	// serves other sessions and CLI runs until its idle timeout, and session B's chain. Neither
+	// is session A's to kill, so the stop must not even ask the registry for kill targets.
+	const world = stopSeams([5501, 7712]);
+	startSessionExposureChain("/proj/a", { start: () => ({ pid: 9076 }) });
+	const ended = await stopSessionExposureChain("/proj/a", world.io);
+	assert.deepEqual(world.killed(), ["9076"], "only the chain session A started is signalled");
+	assert.equal(world.consulted(), 0, "no registry-driven discovery is consulted for kill targets");
+	assert.deepEqual(ended, { stopped: true, confirmed: true }, "the kill was issued and confirmed");
+});
+
+test("stopSessionExposureChain: a session that started no chain stops nothing at its end", async () => {
+	// The production path: the default start seam returns no child, while the registry lists a
+	// live warm-up daemon for the project. None of that is the ended session's to kill.
+	const world = stopSeams([5501]);
+	startSessionExposureChain("/proj/a");
+	startSessionExposureChain("/proj/a", { start: () => undefined });
+	startSessionExposureChain("/proj/a", { start: () => ({}) });
+	const ended = await stopSessionExposureChain("/proj/a", world.io);
+	assert.deepEqual(ended, { stopped: false, confirmed: true }, "a session without a started chain issues no kill");
+	assert.deepEqual(world.killed(), [], "no taskkill ran for the warm-up daemon");
+	assert.equal(world.consulted(), 0, "the registry is not consulted for kill targets");
+});
+
+test("stopSessionExposureChain: two sessions on one project path each stop their own chain", async () => {
+	// Session replacement on one checkout: both chains are recorded for the same project path,
+	// and each session's end consumes exactly its own.
+	const world = stopSeams([5501]);
+	startSessionExposureChain("/proj/a", { start: () => ({ pid: 9076 }) });
+	startSessionExposureChain("/proj/a", { start: () => ({ pid: 7712 }) });
+	const outcomes = [];
+	outcomes.push(await stopSessionExposureChain("/proj/a", world.io));
+	assert.deepEqual(world.killed(), ["9076"], "the first session's end stops its own chain alone");
+	outcomes.push(await stopSessionExposureChain("/proj/a", world.io));
+	assert.deepEqual(world.killed(), ["9076", "7712"], "the second session's end stops its own chain");
+	outcomes.push(await stopSessionExposureChain("/proj/a", world.io));
+	assert.deepEqual(outcomes, [{ stopped: true, confirmed: true }, { stopped: true, confirmed: true }, { stopped: false, confirmed: true }], "each end issues one confirmed kill; a third end issues none");
+	assert.equal(world.consulted(), 0, "the registry is not consulted for kill targets");
 });

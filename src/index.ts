@@ -13,12 +13,14 @@ export default function piCodegraph(pi: ExtensionAPI): void {
   codegraphFirstGate(pi);
   codeGraphTools(pi);
   // The session's `serve --mcp` chain is session-scoped — it serves this session's project
-  // path — so it must not outlive the session (the study's F11 finding). The chain is
-  // recorded when a session starts and stopped, with the exposure module's confirmed
-  // process-tree kill, when the runtime tears the session down (quit, reload, or session
-  // replacement). The stop is fail-open and bounded: a teardown that cannot run never
-  // surfaces into a host that is already shutting down. A subagent child never owns the
-  // session's chain, so it records and stops nothing.
+  // path — so it must not outlive the session (the study's F11 finding). Only a chain the
+  // session started through the module's start seam is recorded and stopped, with the
+  // exposure module's confirmed process-tree kill, when the runtime tears the session down
+  // (quit, reload, or session replacement). That seam's default starts nothing — Pi's own MCP
+  // client spawns the session's chain and exposes no pid — so the stop signals nothing. It is
+  // fail-open and bounded: a teardown that cannot run never surfaces into a host that is
+  // already shutting down. A subagent child never owns the session's chain, so it records and
+  // stops nothing.
   pi.on?.("session_start", (_event, ctx) => {
     if (process.env[CHILD_ENV] === "1") return;
     startSessionExposureChain(ctx.cwd);
