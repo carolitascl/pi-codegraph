@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import net from "node:net";
 import { join } from "node:path";
@@ -33,7 +33,8 @@ export function resetDaemonRegistryMemo(): void {
 }
 
 /** Exported for the tests that read the registry directly; daemonFor and liveDaemonSockets call it in production. */
-/** Daemons registered for `root` in any spelling, newest first. Reads the registry only; starts nothing.
+/** Daemons of `root` in any spelling, newest first: the registry's records merged with the daemon the
+ * project's own pid file names (see pidFileDaemon), one candidate per pid. Reads only; starts nothing.
  * The platform picks the fold: on win32 both spellings compare through the process-lifetime canonical memo.
  * A memoized answer is returned only while every cached record still canonicalizes to `root`: a junction
  * retargeted to another checkout without its registry file changing must stop answering for the old one.
@@ -44,7 +45,8 @@ export function registeredDaemons(root: string, registryDir: string = join(homed
 	try {
 		files = readdirSync(registryDir).filter((file) => file.endsWith(".json"));
 	} catch {
-		return [];
+		// An absent or unreadable registry holds no record: the project's own pid file may still name one.
+		files = [];
 	}
 	const wanted = canonicalRoot(root, platform);
 	// The listing is fresh on every call: a record that appeared or vanished changes it and busts the memo.
@@ -74,8 +76,30 @@ export function registeredDaemons(root: string, registryDir: string = join(homed
 			/* a damaged record is not a daemon */
 		}
 	}
+	// The project's own pid file is discovery under the same budget: a spent deadline reads it no
+	// more than a record, and the partial answer is never memoized. The two sources are merged, one
+	// candidate per pid: a record for the root that carries the file's pid already describes that
+	// daemon, and a stale record (a daemon killed without cleaning up) never shadows a newer live
+	// daemon only the file names. The newest-first sort and the liveness check decide as they always did.
+	if (deadlineAt !== undefined && deadlineAt - Date.now() <= 0) return found;
+	const named = pidFileDaemon(root);
+	if (named !== undefined && !found.some((entry) => named.pid !== undefined && entry.pid === named.pid)) found.push(named);
 	registryMemo = { key, at: Date.now(), daemons: found };
 	return found.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/** Whether a session can know which daemons a project has: an absent registry (ENOENT) means
+ * nothing was ever registered, so nothing registered can be running; every other read failure — permissions,
+ * a path that is not a directory, a link loop, an I/O error — means no session can tell, and a
+ * caller about to touch an index fails closed instead of reading the empty answer as proof that
+ * nothing is there. */
+export function daemonRegistryReadable(registryDir: string = join(homedir(), ".codegraph", "daemons")): boolean {
+	try {
+		readdirSync(registryDir);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
 }
 
 /** The pids a registry record may carry: a positive integer inside the range any supported platform
@@ -86,6 +110,36 @@ const MAX_RECORD_PID = 4_194_304; // the highest pid Linux's pid_max can assign;
 
 function recordPid(pid: unknown): number | undefined {
 	return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= MAX_RECORD_PID ? pid : undefined;
+}
+
+/** The file serve writes beside its socket in the project's own .codegraph: the pid, version, socketPath
+ * and startedAt of the daemon serving that project. */
+const DAEMON_PID_FILE = "daemon.pid";
+
+/** The daemon the project's own pid file names, spelled as its caller spelled the project: a daemon
+ * that outlived its registry record (the record removed, the registry reset while it went on serving)
+ * is still serving, so it is still a candidate. A linked .codegraph is another checkout's index (the
+ * shape the sync and init paths refuse), and a missing, unreadable or malformed file, or one whose
+ * socketPath is not a non-empty string, names nothing: this never throws, and the registry's answer
+ * stands. */
+function pidFileDaemon(root: string): RegisteredDaemon | undefined {
+	try {
+		const index = lstatSync(join(root, ".codegraph"));
+		if (index.isSymbolicLink() || !index.isDirectory()) return undefined;
+		const entry: unknown = JSON.parse(readFileSync(join(root, ".codegraph", DAEMON_PID_FILE), "utf8"));
+		if (entry === null || typeof entry !== "object") return undefined;
+		const record = entry as { socketPath?: unknown; startedAt?: unknown; pid?: unknown };
+		if (typeof record.socketPath !== "string" || record.socketPath.length === 0) return undefined;
+		return {
+			root,
+			socketPath: record.socketPath,
+			startedAt: typeof record.startedAt === "number" ? record.startedAt : 0,
+			pid: recordPid(record.pid),
+		};
+	} catch {
+		/* a file that cannot be read is not a daemon */
+	}
+	return undefined;
 }
 
 /** Whether a process with this pid exists; signal 0 only checks. EPERM means it exists under another user.
@@ -246,7 +300,8 @@ export function liveDaemons(cwd: string, registryDir?: string, platform: NodeJS.
 	return registeredDaemons(cwd, registryDir, platform).filter((entry) => daemonIsLive(entry, platform, deadlineAt));
 }
 
-/** The project's newest daemon from CodeGraph's own registry. Reads only; starts nothing. */
+/** The project's newest daemon: CodeGraph's own registry merged with the daemon its pid file names.
+ * Reads only; starts nothing. */
 export function daemonFor(cwd: string, registryDir?: string, platform: NodeJS.Platform = process.platform, deadlineAt?: number): DaemonInfo {
 	const alive = liveDaemons(cwd, registryDir, platform, deadlineAt)[0];
 	return { alive: alive !== undefined, root: (alive ?? registeredDaemons(cwd, registryDir, platform)[0])?.root };
@@ -430,7 +485,7 @@ function ask(socketPath: string, tool: string, args: Record<string, unknown>, ti
 
 /**
  * Runs one CodeGraph MCP tool call through a daemon already serving `root`, the same text the CLI
- * prints but without a process of its own. It only reads the daemon registry and connects: it never
+ * prints but without a process of its own. It only reads the daemon registry and the project's own pid file and connects: it never
  * starts a daemon, and never throws. Candidates are discovered and queried one at a time, so a
  * daemon is asked before the next candidate's pipe probe can spend the budget; a silent daemon
  * hands the rest of the budget to the next one, and the budget covers discovery too: its pipe

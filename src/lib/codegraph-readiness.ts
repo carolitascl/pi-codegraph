@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
-import { daemonFor, daemonHealth, liveDaemons, mcpCallRequests, mcpCallText, mcpInitializeRequest, mcpLineReader, mcpReplyKind, projectSpelling } from "./codegraph-daemon.ts";
+import { daemonFor, daemonHealth, daemonRegistryReadable, liveDaemons, mcpCallRequests, mcpCallText, mcpInitializeRequest, mcpLineReader, mcpReplyKind, projectSpelling } from "./codegraph-daemon.ts";
 import type { DaemonInfo } from "./codegraph-daemon.ts";
-import { resolveCodegraphEntry } from "./codegraph-cli-resolve.ts";
+import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphEntry } from "./codegraph-cli-resolve.ts";
 import type { CodegraphEntry } from "./codegraph-cli-resolve.ts";
 import { ensureCodegraphInstalled, ensureCodegraphLatest, type CodegraphUpdateCheck, type InstallOutcome } from "./codegraph-update.ts";
 import { windowsTaskkillPath } from "./win32-taskkill.ts";
-import { acquireInitLock, codegraphWritingIndex, indexState, syncLeaseHeldLive, tryAcquireSyncLease, type IndexState } from "./codegraph-lease.ts";
+import { acquireInitLock, codegraphWritingIndex, indexState, lockPathFor, readLeaseVerdict, syncLeaseHeldLive, tryAcquireSyncLease, type IndexState } from "./codegraph-lease.ts";
 import { resolveSessionWorktree, type WorktreeIdentity } from "./worktree-identity.ts";
 import { canonicalRoot } from "./codegraph-canonical.ts";
 
@@ -31,18 +31,20 @@ export type SeedOutcome =
 	| "seed-failed";
 
 /** What the validating sync reported about the staged index: a bare boolean is the exit
- * status alone, while the object form also says whether the sync removed tracked entries
- * (ok = exit 0, removedEntries = entries dropped from the staged index). The staging project
- * has no source files, so a removal there is always a loss: an emptied index must never be
- * published even though the sync exited 0. */
+ * status alone, while the object form also says whether the sync lost tracked entries
+ * (ok = exit 0, removedEntries = an entry dropped from the staged index whose file was still
+ * staged). The validating sync sees the worktree's real sources: dropping an entry
+ * whose file the worktree has is always a loss — an emptied index must never be published even
+ * though the sync exited 0 — while dropping an entry whose file the worktree lacks is the sync
+ * reconciling the snapshot to the worktree's tree. */
 export type SeedSyncReport = boolean | { ok: boolean; removedEntries: boolean };
 
 /** A cold daemon on a network share can need over a minute for its first read. */
 export const WARMUP_TIMEOUT_MS = 120_000;
 export const SYNC_TIMEOUT_MS = 120_000;
 
-/** One retry after this backoff when a sync beside a live daemon fails: the daemon.log busy windows close by themselves in tens of seconds, well inside the 60s wedged-daemon bypass. */
-export const SYNC_RETRY_DELAY_MS = 15_000;
+/** One retry after this backoff when a sync beside a live daemon fails: short enough that a collision with another session's sync costs seconds, while the shared SYNC_TIMEOUT_MS deadline still bounds both attempts. */
+export const SYNC_RETRY_DELAY_MS = 2_000;
 
 /** What a codegraph command reported about itself; the stdout/stderr tails are bounded by the runner. */
 export interface CodegraphCommandInfo {
@@ -97,9 +99,10 @@ async function runSyncWithRetry(
 	cwd: string,
 	sleep: (ms: number) => Promise<void>,
 	sink?: (info: CodegraphCommandInfo) => void,
+	onSpawn?: (pid: number, proxy: boolean) => void,
 ): Promise<boolean> {
 	const deadline = Date.now() + SYNC_TIMEOUT_MS;
-	const attempt = (timeoutMs: number): Promise<boolean> => run(["sync", "-q"], cwd, timeoutMs, undefined, sink);
+	const attempt = (timeoutMs: number): Promise<boolean> => run(["sync", "-q"], cwd, timeoutMs, onSpawn, sink);
 	if (await attempt(SYNC_TIMEOUT_MS)) return true;
 	// The backoff is worth waiting only when a usable budget survives it for the retry.
 	if (deadline - Date.now() <= SYNC_RETRY_DELAY_MS) return false;
@@ -214,7 +217,7 @@ export const INIT_RETRY_COUNT = 3;
 /** How long a killed command may take to be gone before the timeout is reported anyway. */
 const KILL_WAIT_MS = 10_000;
 /** Grace a timed-out command gets to obey SIGTERM before the unignorable SIGKILL ends its tree. */
-const KILL_ESCALATE_MS = 1_000;
+export const KILL_ESCALATE_MS = 1_000;
 /** The init lease must outlive every attempt the held-lock retry loop can spend: each attempt
  * draws its full INIT_TIMEOUT_MS and, when it times out, the runner's SIGKILL grace and kill
  * wait before the next one starts. A lease covering only a single attempt expires mid-sequence
@@ -225,6 +228,11 @@ const INIT_LOCK_SEQUENCE_TTL_MS = (INIT_RETRY_COUNT + 1) * (INIT_TIMEOUT_MS + KI
  * the canonical constant cannot be imported back): the bound after which an unconfirmed
  * teardown's held sync lease is displaced however the recovery probe answered. */
 const SYNC_LEASE_TTL_MS = 300_000;
+/** TTL for the daemon-live branch's sync lease claim, set by measurement: a real `sync -q`
+ * holds the lease about 409 ms (tmp/sync-lease-probe.mjs), so 30 s gives the claim about 75x
+ * its real hold while a hung-but-alive holder suppresses other sessions' refreshes for at
+ * most 30 s — and there the suppressed session still answers its search against the daemon. */
+const DAEMON_LIVE_SYNC_LEASE_TTL_MS = 30_000;
 /** How often an unconfirmed-teardown recovery re-probes the adopted writer pid. */
 const TEARDOWN_RECOVERY_POLL_MS = 250;
 /** The environment variable a subagent child carries; children never start an index operation of their own. */
@@ -258,15 +266,16 @@ export function buildWindowsCommand(args: readonly string[]): string {
 	return ["codegraph", ...args.map(quoteForCmd)].join(" ");
 }
 
-/** The process view the spawn decision needs: the platform, the spawn itself, and the win32
- * cmd-shim resolver. Injectable so the Windows selection is observable off Windows; the
- * default seam is the real thing, and the POSIX branch never asks the resolver for anything. */
+/** The process view the spawn decision needs: the platform, the spawn itself, and the launcher
+ * resolver (npm's cmd-shim on win32, the npm-shim package on darwin). Injectable so both
+ * selections are observable off their platforms; the default seam is the real thing, and the
+ * linux spawn never asks the resolver for anything. */
 export interface SpawnCodegraphSeam {
 	platform(): NodeJS.Platform;
 	/** The spawn: an argument-vector call (command, args, options) or a whole-command-line call
 	 * (command, options) for the cmd.exe fallback. */
 	spawn(command: string, args: readonly string[] | SpawnOptions, options?: SpawnOptions): ChildProcess;
-	/** The win32 cmd-shim resolution: null keeps the cmd.exe fallback. */
+	/** The launcher resolution: null keeps the platform's own launcher fallback. */
 	resolveEntry(): CodegraphEntry | null;
 }
 
@@ -283,16 +292,31 @@ const realSpawnSeam: SpawnCodegraphSeam = {
  * vector carries one verbatim where cmd.exe would expand it into another project). An
  * unresolvable shim — none on PATH, an unknown shape, a vanished target — keeps the exact
  * previous spawn: the whole fixed command line as one cmd.exe-quoted string through shell:true.
- * POSIX takes a plain argument vector in its own detached group. */
-export function spawnCodegraph(args: readonly string[], stdio: ReadonlyArray<"pipe" | "ignore">, seam: SpawnCodegraphSeam = realSpawnSeam): ReturnType<typeof spawn> {
+ * POSIX takes a plain argument vector in its own detached group. On macOS the npm launcher is
+ * likewise resolved, to the platform bundle's node and entry script, and spawned directly with
+ * the launcher's own leading node arguments — the shim's node and the bundle's sh launcher are
+ * skipped — in an environment carrying the host pid the shim would have set; an unresolvable
+ * launcher keeps that plain argument vector, as on every other POSIX platform. Every path hands the
+ * child the environment it is given — the spawning process's own object by default; only the
+ * warm-up passes another, with its idle floor added. */
+export function spawnCodegraph(args: readonly string[], stdio: ReadonlyArray<"pipe" | "ignore">, seam: SpawnCodegraphSeam = realSpawnSeam, env: NodeJS.ProcessEnv = process.env): ReturnType<typeof spawn> {
 	if (seam.platform() === "win32") {
 		const entry = seam.resolveEntry();
 		if (entry !== null) {
-			return seam.spawn(entry.node, [entry.script, ...args], { cwd: tmpdir(), env: process.env, detached: true, windowsHide: true, stdio: [...stdio] });
+			return seam.spawn(entry.node, [entry.script, ...args], { cwd: tmpdir(), env, detached: true, windowsHide: true, stdio: [...stdio] });
 		}
-		return seam.spawn(buildWindowsCommand(args), { cwd: tmpdir(), env: process.env, shell: true, windowsHide: true, stdio: [...stdio] });
+		return seam.spawn(buildWindowsCommand(args), { cwd: tmpdir(), env, shell: true, windowsHide: true, stdio: [...stdio] });
 	}
-	return seam.spawn("codegraph", [...args], { cwd: tmpdir(), env: process.env, detached: true, windowsHide: true, stdio: [...stdio] });
+	if (seam.platform() === "darwin") {
+		// The npm launcher would start two more processes before the engine (the shim's node and
+		// the bundle's sh launcher); a resolved shim and bundle start the engine at once, with the
+		// argv that launcher builds and the host pid it would have set. A miss keeps the spawn below.
+		const entry = seam.resolveEntry();
+		if (entry !== null) {
+			return seam.spawn(entry.node, codegraphEntryArgs(entry, args), { cwd: tmpdir(), env: codegraphDirectStartEnv(env), detached: true, windowsHide: true, stdio: [...stdio] });
+		}
+	}
+	return seam.spawn("codegraph", [...args], { cwd: tmpdir(), env, detached: true, windowsHide: true, stdio: [...stdio] });
 }
 
 
@@ -301,6 +325,23 @@ export function spawnCodegraph(args: readonly string[], stdio: ReadonlyArray<"pi
 const LOCK_LOSER_ADOPT_MS = 5_000;
 /** How often the lock-loser adoption poll re-reads the daemon registry for the winner. */
 const LOCK_LOSER_POLL_MS = 250;
+
+/** The idle timeout of the server the warm-up starts, in milliseconds. The CLI's daemon defaults
+ * to 300 s (600 s while an MCP server holds the project), so a warmed-up server outlived its
+ * session by minutes at 200 MB and more (report F5). The floor rides the warm-up spawn alone, as
+ * CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS — the variable the daemon reads — and only when the environment
+ * does not already set it to a non-empty value: the user's value wins. The daemon's timer runs only
+ * while no client is connected, and when it fires the daemon deregisters itself and unlinks its
+ * socket, whatever ended the session. Every other spawn passes no such variable, and a server the
+ * CLI or an MCP host starts keeps the CLI's defaults. */
+export const WARM_UP_DAEMON_IDLE_TIMEOUT_MS = 60_000;
+
+/** The environment of the warm-up spawn: the spawning process's own plus the floor, unless the
+ * environment already sets the variable to a non-empty value — then it is that very object, and
+ * the user's value rides unchanged. */
+function warmUpDaemonEnv(): NodeJS.ProcessEnv {
+	return process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS ? process.env : { ...process.env, CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: String(WARM_UP_DAEMON_IDLE_TIMEOUT_MS) };
+}
 
 /** The warm gate's verdict: ok says the daemon is warm, wedged names the state where the
  * daemon is alive and holds the daemon lock but never answers — no spawn ran, so nothing was
@@ -313,7 +354,9 @@ export type WarmUpOutcome = { ok: boolean; wedged?: boolean; adopted?: boolean }
  * Makes the project's CodeGraph daemon open its database and start a read worker, so the next real call
  * is fast: talks MCP to `codegraph serve --mcp -p <project>` started from the temp directory (cmd.exe
  * cannot take a UNC working directory), then destroys the pipes and unrefs the child so the server goes
- * on alone as the daemon — it is shared with the user's other sessions, so it is never killed. When a
+ * on alone as the daemon — it is shared with the user's other sessions, so it is never killed — and it
+ * leaves by itself: the spawn carries the extension's idle floor (WARM_UP_DAEMON_IDLE_TIMEOUT_MS),
+ * unless the environment already sets the variable. When a
  * daemon is already alive there is nothing to warm: the alive short-circuit is probe-verified — one
  * health check must actually answer before the warm-up resolves true, still with no spawn — and a
  * wedged daemon resolves { ok: false, wedged: true } with no spawn either, because a fresh serve would
@@ -398,7 +441,9 @@ export async function warmUpDaemonDetailed(cwd: string, background = false, time
 		}, timeoutMs);
 		if (background) timer.unref?.();
 		try {
-			child = spawnCodegraph(["serve", "--mcp", "-p", project], ["pipe", "pipe", "ignore"]);
+			// The server is never killed, so it leaves by its own idle timer: this spawn alone carries the
+			// extension's floor, unless the environment already sets the variable.
+			child = spawnCodegraph(["serve", "--mcp", "-p", project], ["pipe", "pipe", "ignore"], undefined, warmUpDaemonEnv());
 			if (background) {
 				child.unref();
 				(child.stdin as (NodeJS.WritableStream & { unref?(): void }) | null)?.unref?.();
@@ -587,6 +632,13 @@ export function sessionSkipsReadiness(env: Record<string, string | undefined>, r
 	return false; // reload and the child case returned above; skipsSession can only see the negative
 }
 
+/** Whether a /reload has an index it may warm: only the session's own, confirmed present. A
+ * .codegraph linked to another checkout reads "present" through the link and is refused the
+ * way planIndexAction refuses it for every other reason: an automatic warm-up never reaches it. */
+function reloadWarmsIndex(cwd: string): boolean {
+	return indexState(cwd) === "present" && safeIndexDirectory(cwd);
+}
+
 /** How long the forced reindex waits after signalling the project's daemons for their exit:
  * a daemon obeying SIGTERM slowly still holds the old database open (a Windows file lock)
  * while it lives, so the removal must not start under it; a daemon beyond the bound reports
@@ -595,6 +647,13 @@ const DAEMON_STOP_WAIT_MS = 3_000;
 /** How often the daemon stop wait re-probes a signalled daemon's pid. */
 const DAEMON_STOP_POLL_MS = 50;
 
+/** The environmental reasons a due forced rebuild can be declined on this pass: an update
+ * arrived and moved the version, but the pass could not make the workspace ready to delete
+ * and rebuild the index. Ordinary concurrency — a held init lease, an in-flight daemonless
+ * refresh, a recheck that changed hands under the lease — is deliberately absent: a later
+ * pass retries those without the user's help, so they stay silent. */
+export type ReindexDeferralReason = "daemon-registry-unreadable" | "daemon-stop-unconfirmed" | "index-removal-failed";
+
 /** Signals the project's live daemons by their registry records and waits, bounded, for their
  * exit: after a binary update the old daemon keeps the old database open (a Windows file
  * lock) and serves the old formats, so the forced reindex stops them before the index folder
@@ -602,8 +661,13 @@ const DAEMON_STOP_POLL_MS = 50;
  * the liveness probe is proof, while EPERM (a daemon under another user) and any other
  * failure leave the pid counted alive — and a daemon still unproved at the bound leaves the
  * shutdown unconfirmed, so the caller skips the delete instead of removing the index under
- * a daemon nobody proved gone. */
-async function stopProjectDaemons(cwd: string, registryDir?: string): Promise<{ confirmed: boolean }> {
+ * a daemon nobody proved gone. A registry no session can read is not evidence either: it
+ * answers "no daemons" for every project, so only an ABSENT registry proves there was
+ * nothing to stop — every other read failure leaves the shutdown unconfirmed, exactly like
+ * an unproved pid. The widened answer names which environmental answer declined the stop, so
+ * a caller can report a deferred rebuild without re-deriving it. */
+async function stopProjectDaemons(cwd: string, registryDir?: string): Promise<DaemonStopOutcome> {
+	if (!daemonRegistryReadable(registryDir)) return { confirmed: false, reason: "daemon-registry-unreadable" };
 	const pids: number[] = [];
 	try {
 		for (const daemon of liveDaemons(cwd, registryDir)) {
@@ -615,7 +679,7 @@ async function stopProjectDaemons(cwd: string, registryDir?: string): Promise<{ 
 			}
 		}
 	} catch {
-		/* no registry or an unreadable one: there was nothing to stop */
+		/* the registry was readable a moment ago: a directory gone since leaves nothing to stop */
 	}
 	const deadline = Date.now() + DAEMON_STOP_WAIT_MS;
 	while (pids.length > 0 && Date.now() < deadline) {
@@ -632,7 +696,8 @@ async function stopProjectDaemons(cwd: string, registryDir?: string): Promise<{ 
 		});
 		pids.splice(0, pids.length, ...alive);
 	}
-	return { confirmed: pids.length === 0 };
+	if (pids.length === 0) return { confirmed: true };
+	return { confirmed: false, reason: "daemon-stop-unconfirmed" };
 }
 
 /** The process-lifetime record of forced reindexes that already completed, keyed by canonical
@@ -669,11 +734,22 @@ function recordRebuildCompletion(cwd: string, reindexed: { from: string; to: str
 	if (indexState(cwd) === "present") rebuiltProjects.add(rebuildKey(cwd, reindexed.from, reindexed.to));
 }
 
+/** How a daemon stop ended: `true` proves every signalled pid gone; `false` leaves the
+ * shutdown unconfirmed and `reason` names the environmental answer to blame — a registry no
+ * session can read (`daemon-registry-unreadable`), or a signalled pid the liveness probe
+ * could not prove gone at the bound (`daemon-stop-unconfirmed`). A confirmed true never
+ * carries a reason; a confirmed false always does. */
+type DaemonStopOutcome = { confirmed: boolean; reason?: ReindexDeferralReason };
+
+/** The failure report a refresh carries out of its last command: the exit code and stderr tail, plus
+ * an unconfirmed teardown so no caller respawns beside a writer that may still be running. */
+type SyncFailureInfo = { exitCode?: number | null; stderrTail?: string; teardownUnconfirmed?: boolean };
+
 /** Captures the last command outcome a refresh ran, for its failure reports. */
-function lastInfoSink(): { sink: (info: CodegraphCommandInfo) => void; get(): { exitCode?: number | null; stderrTail?: string } | undefined } {
-	let last: { exitCode?: number | null; stderrTail?: string } | undefined;
+function lastInfoSink(): { sink: (info: CodegraphCommandInfo) => void; get(): SyncFailureInfo | undefined } {
+	let last: SyncFailureInfo | undefined;
 	return {
-		sink: (info) => { last = { exitCode: info.exitCode, stderrTail: info.stderrTail }; },
+		sink: (info) => { last = { exitCode: info.exitCode, stderrTail: info.stderrTail, ...(info.teardownUnconfirmed === true ? { teardownUnconfirmed: true } : {}) }; },
 		get: () => last,
 	};
 }
@@ -705,6 +781,12 @@ export interface ReadinessInput {
 	/** Whether codegraph is installed at all; the default installs it once through the first
 	 * available manager (bun, npm, pnpm) when the PATH holds none. */
 	installCheck?(): Promise<InstallOutcome>;
+	/** Turns both checks above off for this pass — the default ones and any injected: they belong
+	 * to session start and run once per process, so the on-demand bring-up a cold search runs goes
+	 * straight to the index work. No `which codegraph`, `codegraph --version` or `npm view` is
+	 * spawned at search time, and with no update reported no forced rebuild can fire either: the
+	 * pass behaves exactly as one whose checks reported "installed, nothing to update". */
+	skipInstallAndUpdateChecks?: boolean;
 	/** The spawn view the forced reindex's replacement preflight consults — the platform and the
 	 * win32 shim resolver decide whether the actual replacement init invocation is spawnable.
 	 * The default is the real seam. */
@@ -724,6 +806,12 @@ export interface ReadinessInput {
 		update?: { from: string; to: string };
 	}): void;
 	onWarmStart?(): void;
+	/** Reports why this pass declined a due forced rebuild — an update that moved the version
+	 * left the old index in place — for exactly the reasons the union above names: the daemon
+	 * registry could not be read, a live daemon's stop could not be proved, or the old index
+	 * folder's removal failed. Fired at most once per pass, only on those declines; lock or
+	 * fence contention, an update that is not due, and a rebuild that ran stay silent. */
+	onReindexDeferred?(reason: ReindexDeferralReason): void;
 }
 
 export interface ReadinessResult {
@@ -742,9 +830,22 @@ type InitLeaseHandle = { release(): void; adopt(pid: number, proxy: boolean): vo
 /** One in-flight readiness run per project: sessions that start together never run two of these. */
 const inFlight = new Map<string, Promise<ReadinessResult>>();
 
+/** The warm-up tail every pass that reaches it shares, an indexed session start and a reload
+ * alike: announces the warm-up, then reports the daemon's verdict; a warm that throws is a
+ * failed one. */
+async function finishWithWarmUp(input: ReadinessInput, verdict: Pick<ReadinessResult, "action" | "ok">): Promise<ReadinessResult> {
+	try { input.onWarmStart?.(); } catch { /* never worth stopping the warm-up */ }
+	try {
+		return { ...verdict, warm: (await input.warm(input.cwd)) ? "ok" : "failed" };
+	} catch {
+		return { ...verdict, warm: "failed" };
+	}
+}
+
 /**
  * Brings the index of the project Pi started in up to date, then, when an index exists, warms the daemon
  * so the first real call is fast. Background by design: never rejects, and the session never waits.
+ * A /reload starts no index work: it only warms the daemon of the index its session already has.
  */
 export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult> {
 	const existing = inFlight.get(input.cwd);
@@ -769,11 +870,19 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 		let unconfirmedWriterProxy = false;
 		let update: CodegraphUpdateCheck = { ran: false };
 		try {
-			// The narrowed gate: reload always skips, an ordinary child skips unless its cwd is its
+			// The narrowed gate: reload always skips the index work, an ordinary child skips unless its cwd is its
 			// own unindexed linked worktree — the only exception that un-skips a child. A child past
 			// this gate can therefore only see action "init" or "none": childWorktreeNeedsIndex
 			// requires indexState absent, which keeps planIndexAction off "sync".
-			if (sessionSkipsReadiness(input.env, input.reason, input.cwd)) return { action: "none", ok: true, warm: "skipped" };
+			if (sessionSkipsReadiness(input.env, input.reason, input.cwd)) {
+				// A /reload is not a new session: the index keeps the plan its session already gave it, so
+				// no install probe, update check, sync or init runs. What a reload does repeat is the daemon
+				// warm-up, so the replacement extension runtime's first query is as fast as the original
+				// session's — and only for a session with an index of its own to warm: a child never warms a
+				// daemon at session start, and another checkout's linked index is never reached.
+				if (input.reason !== "reload" || input.env[CHILD_ENV] === "1" || !reloadWarmsIndex(input.cwd)) return { action: "none", ok: true, warm: "skipped" };
+				return await finishWithWarmUp(input, { action: "none", ok: true });
+			}
 			const childWorktree = input.env[CHILD_ENV] === "1";
 
 			// The install seam: when the PATH holds no codegraph at all, one install attempt
@@ -784,18 +893,25 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			// update check is skipped rather than started beside a possibly-live installer, and
 			// the index keeps its ordinary plan.
 			let installUnconfirmed = false;
-			try {
-				const install = await (input.installCheck ?? ensureCodegraphInstalled)();
-				installUnconfirmed = install.teardownUnconfirmed === true;
-			} catch {
-				/* fail open: the update check's version probe reports the absence */
+			// A pass with the checks off — the on-demand bring-up a cold search runs — consults
+			// neither seam, the injected ones included: it behaves exactly as a pass whose checks
+			// reported "installed, nothing to update", so nothing spawns at search time and no
+			// forced rebuild can fire below.
+			const checksOff = input.skipInstallAndUpdateChecks === true;
+			if (!checksOff) {
+				try {
+					const install = await (input.installCheck ?? ensureCodegraphInstalled)();
+					installUnconfirmed = install.teardownUnconfirmed === true;
+				} catch {
+					/* fail open: the update check's version probe reports the absence */
+				}
 			}
 			// The update seam: once per process, before the index is planned, the running codegraph
 			// binary is compared against the registry latest and updated through its install source
 			// (S1-S4/S6). Every step fails open — a failed probe, an unavailable registry, an unknown
 			// source, or a failed update leaves this session running the current binary unchanged.
 			try {
-				if (!installUnconfirmed) update = await (input.updateCheck ?? ensureCodegraphLatest)();
+				if (!installUnconfirmed && !checksOff) update = await (input.updateCheck ?? ensureCodegraphLatest)();
 			} catch {
 				update = { ran: false };
 			}
@@ -858,10 +974,10 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 								const stopped = await stopProjectDaemons(input.cwd, input.registryDir);
 								// Rechecked under the lease: the index may have changed hands while this
 								// session waited for the lock.
-								if (stopped.confirmed
+								const rebuildable = stopped.confirmed
 									&& indexState(input.cwd) === "present"
-									&& planIndexAction(input.cwd, "absent", input.isProjectRoot) === "init"
-									&& deleteIndexFolder(input.cwd)) {
+									&& planIndexAction(input.cwd, "absent", input.isProjectRoot) === "init";
+								if (rebuildable && deleteIndexFolder(input.cwd)) {
 									// Both leases now span the replacement init: the init branch releases the init
 									// lease like the plain init path's own lock, the pass finally releases the fence.
 									reindexLock = lock;
@@ -875,6 +991,16 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 									reindexFence.release();
 									reindexFence = undefined;
 									lock.release();
+									// The deferral's one user-visible report: the rebuild was due and the pass
+									// declined it for an environmental reason. Contention — another session's
+									// init lease or an in-flight refresh — and a recheck that changed hands under
+									// the lease are ordinary concurrency: a later pass retries without the user's
+									// help, so they stay silent.
+									if (!stopped.confirmed) {
+										if (stopped.reason !== undefined) input.onReindexDeferred?.(stopped.reason);
+									} else if (rebuildable) {
+										input.onReindexDeferred?.("index-removal-failed");
+									}
 								}
 								}
 							}
@@ -1016,12 +1142,9 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			if (childWorktree) return { action, ok, warm: "skipped", ...(seedError === undefined ? {} : { error: seedError }) };
 			// A failed sync still leaves an index to warm; a failed init leaves nothing worth warming.
 			if (standDown || !(action === "sync" || (action === "init" && ok))) return { action, ok, warm: "skipped", ...(seedError === undefined ? {} : { error: seedError }) };
-			try { input.onWarmStart?.(); } catch { /* never worth stopping the warm-up */ }
-			try {
-				return { action, ok, warm: (await input.warm(input.cwd)) ? "ok" : "failed" };
-			} catch {
-				return { action, ok, warm: "failed" };
-			}
+			// Awaited inside the try, so the pass finally runs once the warm-up settles, as it did while
+			// the tail was inline.
+			return await finishWithWarmUp(input, { action, ok });
 		} catch (error: unknown) {
 			// An unexpected exception is not a deliberate skip: carry its reason so the session
 			// surfaces it instead of silently reporting that nothing happened.
@@ -1067,7 +1190,7 @@ export interface SearchSyncInput {
 	run: CodegraphRun;
 	/** Sleeps the live-daemon sync retry backoff; injectable for tests. */
 	sleep?(ms: number): Promise<void>;
-	onFailed?(stage: "lease" | "sync", info: { daemonAlive: boolean; exitCode?: number | null; stderrTail?: string }): void;
+	onFailed?(stage: "lease" | "sync", info: { daemonAlive: boolean; exitCode?: number | null; stderrTail?: string; teardownUnconfirmed?: boolean }): void;
 	/** Surfaces an unexpected exception from the refresh itself (not a command failure). */
 	onError?(reason: string): void;
 }
@@ -1078,7 +1201,9 @@ const searchSyncInFlight = new Map<string, Promise<void>>();
 /**
  * Refreshes the index before a search and resolves once that refresh has settled: sync -q only.
  * A live daemon holds the writer lock and is never stale, and a CLI sync coexists with it
- * (daemon.log auto-syncs); without one, the sync lease decides who refreshes. A call that arrives
+ * (daemon.log auto-syncs); the daemon-live branch claims the cross-session sync lease before
+ * spawning (a live foreign holder skips its own spawn and simply answers its search), and
+ * without a daemon the sync lease decides who refreshes. A call that arrives
  * while a refresh is in flight resolves with that same job instead of starting another. The whole
  * refresh — attempts and backoff together — stays within one sync timeout. Never rejects; failures
  * surface only through onFailed.
@@ -1096,8 +1221,45 @@ export function syncBeforeSearch(input: SearchSyncInput): Promise<void> {
 			let alive = false;
 			try { alive = daemonFor(input.cwd, input.registryDir).alive; } catch { /* not alive */ }
 			if (alive) {
-				const synced = await runSyncWithRetry(input.run, input.cwd, sleep, info.sink);
-				if (!synced) input.onFailed?.("sync", { daemonAlive: true, ...(info.get() ?? {}) });
+				// Claim-then-adopt: a live foreign holder is syncing right now — this session runs
+				// nothing and answers its search (adopt) instead of waiting out the collision. A skip
+				// is not a failure: never reported through onFailed, the search proceeds.
+				if (syncLeaseHeldLive(input.cwd, input.locksDir)) return;
+				const lease = tryAcquireSyncLease(input.cwd, input.locksDir, DAEMON_LIVE_SYNC_LEASE_TTL_MS);
+				if (lease === undefined) {
+					// The claim was lost. Lost to a live holder, or to a winner still mid-publish on a
+					// free path, that other refresh is happening now: skip quietly the same way. A
+					// damaged token (verdict unknown) is the one case this branch refreshes through
+					// anyway: here the lease is only a collision courtesy — a live daemon coexists with
+					// `sync -q` by design and the one retry already absorbs the race — so damage must
+					// not silently suppress a daemon-live session's refresh. This deliberately differs
+					// from the daemon-less path below, where the lease decides who refreshes at all and
+					// the same verdict reports lease-blocked instead.
+					if (readLeaseVerdict(lockPathFor(input.cwd, "sync", input.locksDir), Date.now(), input.cwd) !== "unknown") return;
+					const synced = await runSyncWithRetry(input.run, input.cwd, sleep, info.sink);
+					if (!synced) input.onFailed?.("sync", { daemonAlive: true, ...(info.get() ?? {}) });
+					return;
+				}
+				let writerPid: number | undefined;
+				let writerProxy = false;
+				try {
+					// The sync child is adopted onto the lease exactly as daemonlessRefresh does: the
+					// detached child can outlive this launcher, and its recorded pid keeps the verdict
+					// held-live while it writes.
+					const adoptChild = (pid: number, proxy: boolean): void => {
+						writerPid = pid;
+						writerProxy = proxy;
+						lease.adopt(pid, proxy);
+					};
+					const synced = await runSyncWithRetry(input.run, input.cwd, sleep, info.sink, adoptChild);
+					if (!synced) input.onFailed?.("sync", { daemonAlive: true, ...(info.get() ?? {}) });
+				} finally {
+					// An unconfirmed teardown never releases here, exactly as in the daemon-less path: the
+					// writer may still be running, and the held token — with the adopted pid — fences other
+					// sessions until the recovery proves it gone.
+					if (info.get()?.teardownUnconfirmed === true) holdLeaseUntilWriterGone(lease, writerPid, SYNC_LEASE_TTL_MS, writerProxy);
+					else lease.release();
+				}
 				return;
 			}
 			// Daemon-less: the sync lease decides who refreshes (daemonlessRefresh decides). A live
@@ -1237,18 +1399,42 @@ const GROUP_GONE_POLL_MS = 20;
 /** How long a settlement waits after the group SIGKILL for the last group member to be gone.
  * Members normally vanish within a poll tick; a PID 1 that never reaps orphans keeps dead
  * members enumerable forever, so the wait is capped, never unbounded. */
-const GROUP_GONE_CAP_MS = 2_000;
+export const GROUP_GONE_CAP_MS = 2_000;
+
+/** Whether a signal-0 probe on `target` — a pid, or a process group as its negative — answers
+ * ESRCH: the only answer that proves nothing is there. EPERM or any other failure says nothing
+ * about the target, so it never does. */
+function signalZeroSaysGone(target: number): boolean {
+	try {
+		process.kill(target, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
+/** Whether a killed child is gone together with the process group it leads: only ESRCH from BOTH
+ * signal-0 probes is proof — the pid's own first (F7), then the group's. The group probe alone
+ * reports a child that leads no group gone from its first poll while its pid lives — a
+ * non-detached spawn answers ESRCH for `-pid` — and an EPERM answer is a live pid this process
+ * merely cannot signal. Shared with the CLI fallback's teardown, which needs the same verdict. */
+export function killedProcessGone(pid: number): boolean {
+	return signalZeroSaysGone(pid) && signalZeroSaysGone(-pid);
+}
 
 /** SIGKILL delivery and orphan reaping lag the kill that sent them: a group kill that returned
  * has marked its members, not removed them. Holds the caller's settlement until the killed
- * group holds no member that can still run — `kill(-pgid, 0)` rejects exactly then: Darwin
- * already ignores unreaped zombies (which can neither run nor write), while Linux counts
- * them, so the wait there also covers reaping, capped for a PID 1 that never reaps. Windows
+ * group holds no member that can still run AND its leader's pid answers ESRCH — the
+ * `killedProcessGone` verdict, so a child that leads no group is never called gone on the
+ * group probe alone (F7). The group probe, `kill(-pgid, 0)`, already ignores unreaped
+ * zombies on Darwin (which can neither run nor write) while Linux counts them, so the wait
+ * there also covers reaping; the pid probe counts a zombie until the caller's own runtime
+ * reaps its child. Both are capped for a PID 1 that never reaps. Windows
  * has no process groups to probe, and its taskkill /T /F runs asynchronously: the settlement
  * observes a CONFIRMED kill — `windowsKillDone`, wired by the caller from the kill helper's own
  * outcome — and is bounded by the same cap when that result cannot be confirmed,
  * so a caller never releases its index lease while members of the tree can still run. */
-function waitForKilledGroup(pgid: number | undefined, capMs: number, isSettled: () => boolean, onGone: () => void, windowsKillDone?: () => boolean): void {
+export function waitForKilledGroup(pgid: number | undefined, capMs: number, isSettled: () => boolean, onGone: () => void, windowsKillDone?: () => boolean): void {
 	if (pgid === undefined) {
 		onGone();
 		return;
@@ -1268,13 +1454,7 @@ function waitForKilledGroup(pgid: number | undefined, capMs: number, isSettled: 
 	}
 	const probe = () => {
 		if (isSettled()) return;
-		let gone = false;
-		try {
-			process.kill(-pgid, 0);
-		} catch {
-			gone = true;
-		}
-		if (gone || Date.now() >= deadline) onGone();
+		if (killedProcessGone(pgid) || Date.now() >= deadline) onGone();
 		else setTimeout(probe, GROUP_GONE_POLL_MS);
 	};
 	probe();
@@ -1491,7 +1671,7 @@ export function indexedFileCount(statusOutput: string): number | undefined {
 
 /** Whether `cwd` is a seed's staging project (`<worktree>/.codegraph/seed-<random>` holding the
  * staged `.codegraph/codegraph.db`): the one call whose validating sync must see the target
- * worktree's sources instead of the deliberately source-less staging directory. */
+ * worktree's sources rather than the source-less directory the seed created. */
 function isSeedStagingRoot(cwd: string): boolean {
 	return basename(cwd).startsWith("seed-") && basename(dirname(cwd)) === ".codegraph" && existsSync(join(cwd, ".codegraph", "codegraph.db"));
 }
@@ -1585,8 +1765,9 @@ async function stagedTrackedPaths(cwd: string, onSpawn?: (pid: number, proxy: bo
  * target worktree's real sources, reporting the SeedSyncReport object form. `sync -q` prints
  * nothing (probed: it is quiet even while dropping every entry), so removal is detected by a
  * before/after tracked-file-identity probe through `codegraph files --format flat -j` — the same CLI: an exit-0
- * sync that still dropped entries copied an index that does not match the worktree's files, and
- * the seed must fail instead of publishing it. Any step that cannot prove the copy — a staging
+ * sync that still dropped entries for files the staging keeps copied an index that does not match
+ * the worktree's files, and the seed must fail instead of publishing it. Entries dropped
+ * for files the worktree lacks are the sync reconciling the copy. Any step that cannot prove the copy
  * whose sources cannot be linked, a listing that cannot be read — fails closed with ok=false, and
  * every other call shape keeps runCodegraph's plain boolean contract.
  */
@@ -1605,9 +1786,14 @@ export function runCodegraphSeedSync(args: readonly string[], cwd: string, timeo
 		if (!(await runCodegraph(args, cwd, timeoutMs, onSpawn, onInfo))) return { ok: false, removedEntries: false };
 		const after = await stagedTrackedPaths(cwd, onSpawn, onInfo);
 		// An after-listing that cannot be read cannot prove the entries survived: fail closed.
+		if (after === undefined) return { ok: true, removedEntries: true };
 		// Identities, never the net count: a sync that swaps one entry for another keeps the
-		// count but still dropped a tracked entry, and the report must say so.
-		return { ok: true, removedEntries: after === undefined || [...before].some((path) => !after.has(path)) };
+		// count but still dropped a tracked entry, and the report must say so. A dropped entry
+		// is a loss only while its file is still staged — the sync removed a present source. An
+		// entry whose file the worktree lacks (the main index tracks a path beyond the worktree's
+		// commit) is the sync reconciling the snapshot to the worktree's tree: the prune the
+		// validating sync exists for, not a failed validation.
+		return { ok: true, removedEntries: [...before].some((path) => !after.has(path) && existsSync(join(cwd, path))) };
 	})();
 }
 

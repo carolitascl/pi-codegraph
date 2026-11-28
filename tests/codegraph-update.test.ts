@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,7 @@ import {
 	type CodegraphInstallSource,
 	type ExecResult,
 } from "../src/lib/codegraph-update.ts";
+import { clearCodegraphResolveCache } from "../src/lib/codegraph-cli-resolve.ts";
 
 /** A backslash without a backslash literal, so win32 fixture paths stay transport-safe. */
 const BS = String.fromCharCode(92);
@@ -518,10 +519,108 @@ test("defaultExec: the production runner executes the real codegraph shim on win
 	assert.match(result.stdout, /\d+\.\d+\.\d+/, "the real binary answers with a version");
 });
 
+/** Pins process.platform for the test's lifetime, so the darwin-gated spawn selection is
+ * exercised on any POSIX host. */
+function withPlatform(t: test.TestContext, platform: string): void {
+	const previous = process.platform;
+	Object.defineProperty(process, "platform", { configurable: true, value: platform });
+	t.after(() => Object.defineProperty(process, "platform", { configurable: true, value: previous }));
+}
+
+/** The leading flags the macOS bundle's own bin/codegraph passes to its node (S4). */
+const MAC_NODE_ARGS = ["--liftoff-only", "--disable-warning=ExperimentalWarning", "--max-semi-space-size=16"];
+/** A line feed without an escape sequence, so the fixture scripts below stay transport-safe. */
+const NL = String.fromCharCode(10);
+
+/** One on-disk macOS installation the real resolver walks: a bin directory whose `codegraph`
+ * links to the launcher package's npm-shim.js — an sh script answering `shim:<args>` — beside the
+ * platform bundle directory named after the host architecture, holding (with `bundle`) a fake
+ * node: an sh script echoing its arguments and the host pid it was handed, one per line. The
+ * fixture bin leads PATH for the test's lifetime, so the spawn under test meets this installation
+ * and no other; the spawn itself is real — the fake node's output is the observation. */
+function macInstallation(t: test.TestContext, bundle: boolean): { node: string; script: string } {
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-mac-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const scope = join(root, "node_modules", "@colbymchenry");
+	const bin = join(root, "bin");
+	mkdirSync(join(scope, "codegraph"), { recursive: true });
+	mkdirSync(bin);
+	const shim = join(scope, "codegraph", "npm-shim.js");
+	writeFileSync(shim, ["#!/bin/sh", 'echo "shim:$*"'].join(NL) + NL);
+	chmodSync(shim, 0o755);
+	symlinkSync(shim, join(bin, "codegraph"));
+	const bundleDir = join(scope, "codegraph-darwin-" + process.arch);
+	const node = join(bundleDir, "node");
+	const script = join(bundleDir, "lib", "dist", "bin", "codegraph.js");
+	if (bundle) {
+		mkdirSync(join(bundleDir, "lib", "dist", "bin"), { recursive: true });
+		writeFileSync(node, ["#!/bin/sh", 'for arg in "$@"; do echo "$arg"; done', 'echo "host-ppid=$CODEGRAPH_HOST_PPID"'].join(NL) + NL);
+		chmodSync(node, 0o755);
+		writeFileSync(script, "// the entry script: never executed, the fake node only echoes its path" + NL);
+	}
+	const previousPath = process.env.PATH;
+	process.env.PATH = bin + ":" + previousPath;
+	t.after(() => {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+	});
+	return { node, script };
+}
+
+test("defaultExec: on darwin a resolved npm shim starts the bundle's node on the entry script with the launcher's leading flags", { timeout: 30_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	const previousPpid = process.env.CODEGRAPH_HOST_PPID;
+	delete process.env.CODEGRAPH_HOST_PPID;
+	t.after(() => {
+		if (previousPpid === undefined) delete process.env.CODEGRAPH_HOST_PPID;
+		else process.env.CODEGRAPH_HOST_PPID = previousPpid;
+	});
+	const { script } = macInstallation(t, true);
+	withPlatform(t, "darwin");
+	clearCodegraphResolveCache();
+	t.after(() => clearCodegraphResolveCache());
+
+	const direct = await defaultExec("codegraph", ["--version"], VERSION_TIMEOUT_MS);
+	assert.equal(direct.ok, true, direct.stderr);
+	assert.deepEqual(direct.stdout.split(NL), [...MAC_NODE_ARGS, script, "--version", "host-ppid=" + process.pid, ""], "the bundled node, the leading flags, the entry script, the CLI arguments, and the host pid the shim would have set");
+
+	process.env.CODEGRAPH_HOST_PPID = "4242";
+	const inherited = await defaultExec("codegraph", ["--version"], VERSION_TIMEOUT_MS);
+	assert.deepEqual(inherited.stdout.split(NL), [...MAC_NODE_ARGS, script, "--version", "host-ppid=4242", ""], "an inherited CODEGRAPH_HOST_PPID reaches the engine unchanged");
+});
+
+test("defaultExec: on darwin a launcher without its platform bundle keeps the launcher spawn", { timeout: 30_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	// No platform bundle beside the shim, so the launcher does not resolve: the launcher on PATH
+	// runs, exactly the spawn a bare `codegraph` always was.
+	macInstallation(t, false);
+	withPlatform(t, "darwin");
+	clearCodegraphResolveCache();
+	t.after(() => clearCodegraphResolveCache());
+
+	const result = await defaultExec("codegraph", ["--version"], VERSION_TIMEOUT_MS);
+	assert.equal(result.ok, true, result.stderr);
+	assert.equal(result.stdout, "shim:--version" + NL);
+});
+
 test("ensureCodegraphInstalled: an installed shim installs nothing", async () => {
 	const { exec, calls } = execByFirstArg({ which: () => ok("/Users/tester/.bun/bin/codegraph\n") });
 	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin" }), { installed: true });
 	assert.deepEqual(calls.map((call) => call.command), ["which"]);
+});
+
+test("ensureCodegraphInstalled: a confirmed install is memoized for the process — two passes spawn `which` once", async () => {
+	clearCodegraphUpdateCaches();
+	const { exec, calls } = execByFirstArg({ which: () => ok("/Users/tester/.bun/bin/codegraph") });
+	const first = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	const second = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	assert.equal(second, first, "the memoized outcome object is shared");
+	assert.deepEqual(calls.map((call) => call.command), ["which"], "`which codegraph` runs once per process once it has confirmed the install");
+
+	clearCodegraphUpdateCaches();
+	await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	assert.deepEqual(calls.map((call) => call.command), ["which", "which"], "the cleared memo re-probes PATH");
+	clearCodegraphUpdateCaches();
 });
 
 test("ensureCodegraphInstalled: a missing codegraph installs through the first available manager", async () => {
@@ -559,6 +658,8 @@ test("ensureCodegraphInstalled: a failed install falls through; no manager means
 		bun: (args) => (args[0] === "--version" ? ok("1.x") : fail("EACCES")),
 	});
 	assert.deepEqual(await ensureCodegraphInstalled(fell.exec, { platform: "darwin" }), { installed: true, via: "npm" });
+	// A confirmed install is this process's answer (S3): the no-manager scenario is a fresh process.
+	clearCodegraphUpdateCaches();
 	const none = execByFirstArg({ which: () => fail("not found"), npm: () => fail("x"), bun: () => fail("x"), pnpm: () => fail("x") });
 	const outcome = await ensureCodegraphInstalled(none.exec, { platform: "darwin" });
 	assert.equal(outcome.installed, false);
@@ -583,15 +684,17 @@ test("ensureCodegraphInstalled: an unconfirmed teardown stops the manager fall-t
 test("ensureCodegraphInstalled: one in-flight fresh install is shared across concurrent callers", async () => {
 	clearCodegraphUpdateCaches();
 	let addCalls = 0;
-	let onPath = false;
 	const releases: Array<() => void> = [];
 	const { exec } = execByFirstArg({
-		which: () => (onPath ? ok("/Users/tester/.bun/bin/codegraph\n") : fail("not found")),
+		which: () => fail("not found"),
 		npm: (args) => (args[0] === "view" ? ok("1.6.5\n") : undefined),
 		bun: (args) => {
 			if (args[0] === "--version") return ok("1.x");
 			if (args[0] === "add") {
 				addCalls += 1;
+				// Only the first install is held open: a second one, which the memo must prevent,
+				// settles at once and fails the count below instead of hanging the test.
+				if (addCalls > 1) return ok("installed");
 				return new Promise<ExecResult>((resolve) => {
 					releases.push(() => resolve(ok("installed")));
 				});
@@ -606,9 +709,11 @@ test("ensureCodegraphInstalled: one in-flight fresh install is shared across con
 	assert.deepEqual(await first, { installed: true, via: "bun" });
 	assert.deepEqual(await second, { installed: true, via: "bun" }, "the second caller rides the first caller's install, it never starts its own");
 	assert.equal(addCalls, 1, "one global install serves every concurrent readiness pass");
-	onPath = true;
-	assert.deepEqual(await ensureCodegraphInstalled(exec, { platform: "darwin" }), { installed: true }, "a settled install is not memoized: the next call re-probes PATH");
-	assert.equal(addCalls, 1, "the re-probe finds the shim and installs nothing");
+	// The confirmed install is this process's answer (S3): a later pass shares it and spawns
+	// nothing — no second `which`, and never a second install.
+	assert.equal(await ensureCodegraphInstalled(exec, { platform: "darwin" }), await first, "a confirmed install is memoized: the next pass shares it instead of re-probing PATH");
+	assert.equal(addCalls, 1, "one global install serves the whole process");
+	clearCodegraphUpdateCaches();
 });
 
 test("ensureCodegraphInstalled: a prerelease registry latest keeps its suffix in the pinned spec", async () => {
@@ -779,6 +884,30 @@ test("ensureCodegraphInstalled: an ordinary confirmed failure keeps the retry pa
 	clearCodegraphUpdateCaches();
 });
 
+
+test("ensureCodegraphInstalled: a failed pass still retries, and the pass that then confirms the install is the one the process keeps", async () => {
+	clearCodegraphUpdateCaches();
+	let whichCalls = 0;
+	let onPath = false;
+	const { exec } = execByFirstArg({
+		which: () => {
+			whichCalls += 1;
+			return onPath ? ok("/Users/tester/.bun/bin/codegraph") : fail("not found");
+		},
+		npm: () => fail("registry down"),
+		bun: () => fail("ENOENT"),
+		pnpm: () => fail("ENOENT"),
+	});
+	const failed = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	assert.equal(failed.installed, false, "a failed pass confirms nothing");
+	onPath = true;
+	const confirmed = await ensureCodegraphInstalled(exec, { platform: "darwin" });
+	assert.deepEqual(confirmed, { installed: true }, "the next pass re-probes PATH: a failure is never memoized");
+	assert.equal(whichCalls, 2, "the retry ran `which` a second time");
+	assert.equal(await ensureCodegraphInstalled(exec, { platform: "darwin" }), confirmed, "every later pass shares the confirmation instead of probing again");
+	assert.equal(whichCalls, 2, "`which` runs no third time once an install is confirmed");
+	clearCodegraphUpdateCaches();
+});
 
 test("detectCodegraphInstallSource: win32 PATH order resolves the earlier native pnpm over a later .cmd", async () => {
 	const home = ["C:", "Users", "admin"].join(BS);

@@ -45,14 +45,29 @@ export function lockPathFor(cwd: string, kind: LeaseKind, locksDir: string = def
 	return join(locksDir, `${digest}.${kind}.json`);
 }
 
-/** CodeGraph's own writer lock, any launcher's: a live pid in `.codegraph/codegraph.lock` means an index write is in progress right now. */
+/** CodeGraph's own writer lock, any launcher's: a live pid in `.codegraph/codegraph.lock` means an index write is in progress right now. The marker's pid is read either as a plain integer (the original shape) or as a JSON object carrying a numeric `pid` — extra fields such as `mode`/`startedAt` ride along unused; anything unreadable or unparsable keeps the existing fail-open answer "not writing". This probe reads only `.codegraph/codegraph.lock`, the index-time marker: `.codegraph/writer.pid` is CodeGraph's standing daemon ownership record, present whenever a daemon is ready, and is deliberately NOT a write signal. */
 export function codegraphWritingIndex(cwd: string): boolean {
 	try {
-		const pid = Number.parseInt(readFileSync(join(cwd, ".codegraph", "codegraph.lock"), "utf8").trim(), 10);
-		return Number.isInteger(pid) && pid > 0 && processAlive(pid);
+		const pid = markerPid(readFileSync(join(cwd, ".codegraph", "codegraph.lock"), "utf8").trim());
+		return pid !== undefined && processAlive(pid);
 	} catch {
 		return false;
 	}
+}
+
+/** The writer pid carried by the marker file's two observed shapes: a plain integer pid string (the shape this probe always read), or a JSON object with a numeric `pid` field. Anything else — an unparsable payload, an object without an integral positive `pid` — yields undefined, which reads as "not writing" exactly like a failed read. */
+function markerPid(raw: string): number | undefined {
+	const plain = Number.parseInt(raw, 10);
+	if (Number.isInteger(plain) && plain > 0) return plain;
+	try {
+		const marker: unknown = JSON.parse(raw);
+		if (typeof marker !== "object" || marker === null) return undefined;
+		const pid = (marker as { pid?: unknown }).pid;
+		if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) return pid;
+	} catch {
+		/* not JSON: not a marker shape this probe reads */
+	}
+	return undefined;
 }
 
 const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	acquireInitLock,
+	codegraphWritingIndex,
 	defaultLocksDir,
 	lockPathFor,
 	readLeaseVerdict,
@@ -345,6 +346,30 @@ test("a missing launcher token still holds while a live external CodeGraph write
 
 	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), "not-a-pid");
 	assert.equal(readLeaseVerdict(path, now, cwd), "free", "a garbage writer lock leaves the missing token free");
+});
+
+test("codegraphWritingIndex accepts both marker shapes: plain integer and JSON pid object", (t) => {
+	const cwd = project(t);
+	mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+	const marker = join(cwd, ".codegraph", "codegraph.lock");
+
+	// The JSON shape a launcher can leave behind: a JSON object carrying a numeric pid, with
+	// extra fields (mode/startedAt) riding along. When the probe only ran parseInt, it got NaN
+	// here and the fence silently never fired while a writer was live.
+	writeFileSync(marker, JSON.stringify({ pid: process.pid, mode: "daemon", startedAt: Date.now() }));
+	assert.equal(codegraphWritingIndex(cwd), true, "a JSON payload naming a live pid means an index write is in progress");
+
+	// The same shape with a dead pid names no live writer: not writing.
+	writeFileSync(marker, JSON.stringify({ pid: deadPid() }));
+	assert.equal(codegraphWritingIndex(cwd), false, "a JSON payload naming a dead pid is not a write in progress");
+
+	// Garbage keeps its existing fail-open answer: unreadable or unparsable means not writing.
+	writeFileSync(marker, "not-a-pid");
+	assert.equal(codegraphWritingIndex(cwd), false, "an unparsable payload still means not writing");
+
+	// The original plain-integer shape must not regress.
+	writeFileSync(marker, String(process.pid));
+	assert.equal(codegraphWritingIndex(cwd), true, "a plain-integer live pid still means an index write is in progress");
 });
 
 test("a token from another host or PID namespace is never judged dead locally: unknown, never stealable", (t) => {

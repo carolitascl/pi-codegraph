@@ -13,10 +13,9 @@ import { basename, dirname, join } from "node:path";
 /**
  * The agent mcp.json files that may carry a `codegraph` entry: the Pi agent home and the Gentle
  * Shell isolated home. Each honors the override that also moves the directory the session loads
- * mcp.json from — GENTLE_PI_AGENT_HOME, then PI_CODING_AGENT_DIR, for the Pi home (the rule
- * gentle-shell's resolveGentlePiAgentHome applies in its lib/agent-home.ts, mirrored here) and
- * GENTLE_SHELL_HOME for the isolated home (that project's isolatedDir in
- * lib/gentle-shell-launcher.ts, mirrored here), an empty value falling through like
+ * mcp.json from — GENTLE_PI_AGENT_HOME, then PI_CODING_AGENT_DIR, for the Pi home (mirroring
+ * resolveGentlePiAgentHome in lib/agent-home.ts) and GENTLE_SHELL_HOME for the isolated home
+ * (mirroring isolatedDir in lib/gentle-shell-launcher.ts), an empty value falling through like
  * an unset one — so the targets are the session's active homes, with `home` supplying the
  * default paths only when no override is set.
  */
@@ -495,7 +494,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * nested deeper than {@link MAX_JSON_DEPTH} is not traversed: its caller reports the splice
  * unpreservable rather than risk the recursive walk exhausting the stack.
  */
-function codegraphEntryInsertion(text: string): { at: number; emptyEntry: boolean } | undefined {
+function codegraphEntryInsertion(text: string): {
+	at: number;
+	closeAt: number;
+	emptyEntry: boolean;
+	multiLine: boolean;
+	eol: string;
+	entryIndent: string;
+	childIndent: string;
+} | undefined {
 	type ValueKind = "object" | "other";
 	interface Property {
 		key: string;
@@ -617,7 +624,15 @@ function codegraphEntryInsertion(text: string): { at: number; emptyEntry: boolea
 	const insertAt = entry.valueStart + 1;
 	let after = insertAt;
 	while (after < text.length && /\s/.test(text[after]!)) after += 1;
-	return { at: insertAt, emptyEntry: text[after] === "}" };
+	const gap = text.slice(insertAt, after);
+	const multiLine = gap.includes("\n");
+	const eol = text.includes("\r\n") ? "\r\n" : "\n";
+	const lineStart = text.lastIndexOf("\n", entry.valueStart - 1) + 1;
+	const entryIndent = /^[ \t]*/.exec(text.slice(lineStart, entry.valueStart))?.[0] ?? "";
+	const indentUnit = entryIndent.includes("\t") ? "\t" : "  ";
+	const emptyEntry = text[after] === "}";
+	const childIndent = multiLine && !emptyEntry ? gap.slice(gap.lastIndexOf("\n") + 1) : entryIndent + indentUnit;
+	return { at: insertAt, closeAt: after, emptyEntry, multiLine, eol, entryIndent, childIndent };
 }
 
 /** A parse-order-free rendering for verifying that a textual edit changed exactly the intended
@@ -657,8 +672,17 @@ function publishExposureText(raw: string, expected: Record<string, unknown>, hoo
 	const insertion = codegraphEntryInsertion(raw);
 	if (insertion === undefined) return undefined;
 	hooks?.duringSplicePreparation?.();
-	const field = insertion.emptyEntry ? `"exposure": "direct"` : `"exposure": "direct", `;
-	const spliced = raw.slice(0, insertion.at) + field + raw.slice(insertion.at);
+	const field = '"exposure": "direct"';
+	let spliced: string;
+	if (!insertion.multiLine) {
+		spliced = raw.slice(0, insertion.at) + (insertion.emptyEntry ? field : field + ", ") + raw.slice(insertion.at);
+	} else if (insertion.emptyEntry) {
+		spliced = raw.slice(0, insertion.at) + insertion.eol + insertion.childIndent + field
+			+ insertion.eol + insertion.entryIndent + raw.slice(insertion.closeAt);
+	} else {
+		const separator = raw[insertion.at] !== undefined && !/\s/.test(raw[insertion.at]!) ? insertion.eol + insertion.childIndent : "";
+		spliced = raw.slice(0, insertion.at) + insertion.eol + insertion.childIndent + field + "," + separator + raw.slice(insertion.at);
+	}
 	let reparsed: unknown;
 	try {
 		reparsed = JSON.parse(spliced);

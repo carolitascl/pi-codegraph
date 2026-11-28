@@ -18,6 +18,7 @@ import {
 	childWorktreeNeedsIndex,
 	indexState,
 	INIT_RETRY_COUNT,
+	killedProcessGone,
 	killWindowsTree,
 	maybeRewarm,
 	planIndexAction,
@@ -35,6 +36,7 @@ import {
 	syncBeforeSearch,
 	warmUpDaemon,
 	warmUpDaemonDetailed,
+	waitForKilledGroup,
 	type ReadinessInput,
 	type SearchSyncInput,
 	type SessionStartReason,
@@ -87,6 +89,13 @@ function worktreePair(t: test.TestContext): { main: string; worktree: string } {
 /** Writes one daemon-registry record for a project into `registry`. */
 function fakeRegistryRecord(registry: string, root: string, socketPath: string, pid: number, startedAt = 1): void {
 	writeFileSync(join(registry, "record.json"), JSON.stringify({ root, socketPath, startedAt, pid }));
+}
+
+/** Writes the pid file the CLI's serve leaves in a project's own .codegraph: a daemon the registry
+ * does not name is still discovered, and stopped, through it (F2). */
+function fakePidFile(cwd: string, socketPath: string, pid: number, startedAt = 1): void {
+	mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+	writeFileSync(join(cwd, ".codegraph", "daemon.pid"), JSON.stringify({ pid, version: "fixture", socketPath, startedAt }));
 }
 
 /** A ReadinessInput whose run and warm are counters; nothing real is spawned. The update check
@@ -487,7 +496,7 @@ test("prepareReadiness: a failed daemon-less sync still warms; a failed init doe
 	assert.deepEqual(warmCalls, []);
 });
 
-test("prepareReadiness: an init that succeeds warms; a child or reload does nothing", async (t) => {
+test("prepareReadiness: an init that succeeds warms; a child does nothing", async (t) => {
 	const fresh = dir(t, "init-ok");
 	writeFileSync(join(fresh, "package.json"), "{}\n");
 	const calls: string[] = [];
@@ -529,6 +538,9 @@ test("prepareReadiness: the install seam runs before the update seam and a fresh
 			order.push("update");
 			return { ran: false, version: "1.6.4" };
 		},
+		onStart: (action) => {
+			order.push(`start:${action}`);
+		},
 		run: async (args) => {
 			order.push(args.join(" "));
 			return true;
@@ -537,9 +549,75 @@ test("prepareReadiness: the install seam runs before the update seam and a fresh
 			order.push("warm");
 			return true;
 		},
+		onIndexed: () => {
+			order.push("indexed");
+		},
+		onWarmStart: () => {
+			order.push("warm-start");
+		},
 	}));
 	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" });
-	assert.deepEqual(order, ["install", "update", "init -y", "warm"]);
+	// S3: the session start order, one sequence — install check, update check, the index work (its
+	// start notice and the init run), then the warm-up that ends in the "CodeGraph ready" notice.
+	assert.deepEqual(order, ["install", "update", "start:init", "init -y", "indexed", "warm-start", "warm"]);
+});
+
+test("prepareReadiness: a pass with the checks off runs neither the install nor the update check, and no forced rebuild can fire", async (t) => {
+	// The pass a cold search runs (S3, S6): both checks belong to session start, so the pass
+	// behaves exactly as one whose checks reported "installed, nothing to update" — whatever
+	// checks are injected.
+	let installs = 0;
+	let updates = 0;
+	const checks = {
+		installCheck: async (): Promise<InstallOutcome> => {
+			installs += 1;
+			return { installed: true };
+		},
+		updateCheck: async (): Promise<CodegraphUpdateCheck> => {
+			updates += 1;
+			// Consulted, this seam would demand the forced rebuild of the indexed project below.
+			return { ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" };
+		},
+	};
+	// Leases and daemon records stay in the test's own scratch: should the rebuild fire, it takes
+	// the init lease and consults the daemon registry.
+	const locksDir = dir(t, "checks-off-locks");
+	const registryDir = dir(t, "checks-off-registry");
+	// A cold project still gets its index, as at session start, with no `which` or `npm view` before it.
+	const fresh = dir(t, "checks-off-cold");
+	writeFileSync(join(fresh, "package.json"), "{}\n");
+	const cold: string[] = [];
+	assert.deepEqual(await prepareReadiness(fakeInput(fresh, {
+		...checks,
+		locksDir,
+		registryDir,
+		skipInstallAndUpdateChecks: true,
+		run: async (args) => {
+			cold.push(args.join(" "));
+			return true;
+		},
+	})), { action: "init", ok: true, warm: "ok" });
+	assert.deepEqual(cold, ["init -y"], "the init runs as it does at session start");
+	// An indexed project the same update would have deleted and rebuilt: the ordinary sync runs
+	// on the index that exists and nothing is removed.
+	const indexed = dir(t, "checks-off-indexed");
+	writeFileSync(join(indexed, "package.json"), "{}\n");
+	writeDb(indexed);
+	const synced: string[] = [];
+	assert.deepEqual(await prepareReadiness(fakeInput(indexed, {
+		...checks,
+		locksDir,
+		registryDir,
+		skipInstallAndUpdateChecks: true,
+		run: async (args) => {
+			synced.push(args.join(" "));
+			return true;
+		},
+	})), { action: "sync", ok: true, warm: "ok" });
+	assert.deepEqual(synced, ["sync -q"], "the forced rebuild never fires: the index keeps its plan");
+	assert.equal(readFileSync(join(indexed, ".codegraph", "codegraph.db"), "utf8"), "index", "the existing index is untouched");
+	assert.equal(installs, 0, "no install check ran: `which codegraph` is never spawned");
+	assert.equal(updates, 0, "no update check ran: `codegraph --version` and `npm view` are never spawned");
 });
 
 test("prepareReadiness: a real git project root with no database reaches the session-start init wiring", async (t) => {
@@ -773,7 +851,7 @@ test("prepareReadiness: a reload followed by a startup for the same cwd still ru
 	const cwd = dir(t, "reload-then-startup");
 	writeDb(cwd);
 	const reload = await prepareReadiness(fakeInput(cwd, { reason: "reload" }));
-	assert.deepEqual(reload, { action: "none", ok: true, warm: "skipped" });
+	assert.deepEqual(reload, { action: "none", ok: true, warm: "ok" }, "a reload only warms: the daemon of the index its session already has");
 	const calls: string[] = [];
 	const startup = await prepareReadiness(fakeInput(cwd, {
 		locksDir: dir(t, "reload-then-startup-locks"),
@@ -784,6 +862,69 @@ test("prepareReadiness: a reload followed by a startup for the same cwd still ru
 	}));
 	assert.deepEqual(startup, { action: "sync", ok: true, warm: "ok" }, "the startup is never served the reload's cached skip");
 	assert.deepEqual(calls, ["sync -q"], "the startup runs its own refresh");
+});
+
+test("prepareReadiness: a reload starts no index work and only warms the daemon again", async (t) => {
+	const cwd = dir(t, "reload-warms");
+	const calls: string[] = [];
+	const reload = (overrides: Partial<ReadinessInput> = {}): ReadinessInput =>
+		fakeInput(cwd, {
+			reason: "reload",
+			installCheck: async () => {
+				calls.push("install");
+				return { installed: true };
+			},
+			updateCheck: async () => {
+				calls.push("update");
+				return { ran: false };
+			},
+			seed: async () => {
+				calls.push("seed");
+				return { outcome: "not-seedable" };
+			},
+			run: async (args) => {
+				calls.push(`run:${args.join(" ")}`);
+				return true;
+			},
+			warm: async () => {
+				calls.push("warm");
+				return true;
+			},
+			onStart: () => calls.push("start"),
+			onIndexed: () => calls.push("indexed"),
+			onWarmStart: () => calls.push("warm-start"),
+			...overrides,
+		});
+	// A session without an index has nothing to warm.
+	assert.deepEqual(await prepareReadiness(reload()), { action: "none", ok: true, warm: "skipped" }, "a reload before the index exists warms nothing");
+	assert.deepEqual(calls, [], "no install probe, update check, seed, sync, init or warm-up ran, and no index notice fired");
+	// The index its session already brought up: the warm-up repeats, and nothing else does.
+	writeDb(cwd);
+	assert.deepEqual(await prepareReadiness(reload()), { action: "none", ok: true, warm: "ok" }, "a reload warms the daemon and plans no index action");
+	assert.deepEqual(calls, ["warm-start", "warm"], "the warm-up is the only step a reload runs: no install probe, update check, seed, sync, init or index notice");
+	// A child never warms a daemon at session start, whatever the reason.
+	assert.deepEqual(await prepareReadiness(reload({ env: { GENTLE_PI_AGENTS_CHILD: "1" } })), { action: "none", ok: true, warm: "skipped" }, "a child's reload skips entirely");
+	assert.deepEqual(calls, ["warm-start", "warm"], "the child's reload ran nothing");
+});
+
+test("prepareReadiness: a reload never warms a daemon through another checkout's linked .codegraph", async (t) => {
+	const real = dir(t, "reload-link-real");
+	writeDb(real);
+	const linked = dir(t, "reload-link-linked");
+	symlinkSync(join(real, ".codegraph"), join(linked, ".codegraph"), process.platform === "win32" ? "junction" : "dir");
+	// indexState follows the link to "present": the warm-up must not reach the linked checkout's
+	// daemon, the same refusal planIndexAction gives every other reason.
+	const calls: string[] = [];
+	const reload = await prepareReadiness(fakeInput(linked, {
+		reason: "reload",
+		onWarmStart: () => calls.push("warm-start"),
+		warm: async () => {
+			calls.push("warm");
+			return true;
+		},
+	}));
+	assert.deepEqual(reload, { action: "none", ok: true, warm: "skipped" }, "a linked index is not this workspace's to warm");
+	assert.deepEqual(calls, [], "neither the warm-up notice nor the warm-up itself reached the linked checkout");
 });
 
 test("daemonFor: newest live daemon wins and its registered spelling is returned", (t) => {
@@ -1958,6 +2099,59 @@ test("runCodegraph: a SIGTERM-ignoring command is SIGKILLed before the timeout r
 	assert.deepEqual(gone, [true, true], "the SIGTERM-ignoring tree is already dead when the result settles: the SIGKILL completed before the result was delivered");
 });
 
+test("waitForKilledGroup: a pid that leads no process group is gone only once its own probe answers ESRCH", { timeout: 10_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX process-group probes");
+	// A plain spawn leaves the child in this process's own group: no group carries its pid, so the
+	// group probe answers ESRCH from the first poll on and must never read as the child gone (F7).
+	const child = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
+	t.after(() => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	});
+	await new Promise((resolve) => child.once("spawn", resolve));
+	const pid = child.pid;
+	assert.ok(pid !== undefined);
+	assert.equal(signalZeroErrno(-pid), "ESRCH", "premise: no process group carries the child's pid");
+	assert.equal(signalZeroErrno(pid), undefined, "premise: the child is alive");
+
+	// While the pid lives the wait holds its whole cap instead of reporting gone on the group probe.
+	const capMs = 200;
+	let settledAfter: number | undefined;
+	const startedAt = Date.now();
+	waitForKilledGroup(pid, capMs, () => false, () => {
+		settledAfter = Date.now() - startedAt;
+	});
+	while (settledAfter === undefined && Date.now() - startedAt < 5_000) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	assert.ok(settledAfter !== undefined, "the wait settled, bounded by its cap");
+	assert.ok(settledAfter >= capMs, `a living pid is not reported gone before the cap: the wait settled after ${settledAfter} ms`);
+	assert.equal(killedProcessGone(pid), false, "the verdict for a living pid that leads no group is alive");
+
+	// Once the pid is dead both probes answer ESRCH, and the wait reports gone on its first poll.
+	const exited = new Promise((resolve) => child.once("close", resolve));
+	child.kill("SIGKILL");
+	await exited;
+	assert.equal(killedProcessGone(pid), true, "gone: the pid probe and the group probe both answer ESRCH");
+	let goneAfterKill: number | undefined;
+	const killedAt = Date.now();
+	waitForKilledGroup(pid, 10_000, () => false, () => {
+		goneAfterKill = Date.now() - killedAt;
+	});
+	assert.equal(goneAfterKill, 0, "a dead pid is reported gone on the first poll, not at the end of the cap");
+});
+
+test("killedProcessGone: an EPERM answer keeps the pid alive — only ESRCH is proof it is gone", (t) => {
+	if (process.platform === "win32") return t.skip("POSIX signal-0 probe");
+	// PID 1 belongs to the system: this process has no permission to signal it, so the probe
+	// answers EPERM — success under root, never ESRCH — and the verdict must stay alive.
+	assert.notEqual(signalZeroErrno(1), "ESRCH", "premise: pid 1 exists, and only the permission to signal it is missing");
+	assert.equal(killedProcessGone(1), false, "EPERM (or success) means alive: gone needs ESRCH");
+});
+
 test("runCodegraph: a command that exits zero after handling the timeout's SIGTERM is still failed", async (t) => {
 	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
 	const bin = dir(t, "term-exit-zero-bin");
@@ -2064,6 +2258,16 @@ test("runCodegraphSeedSync: an exit-0 staging sync that drops tracked entries re
 	assert.equal(seen(), "seen", "the validating sync ran with the worktree's real sources visible in the staging project");
 });
 
+test("runCodegraphSeedSync: a sync that removed entries for files the worktree lacks reports no removal", async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	// The staged index starts with {a,b,c} and only src/a.ts exists in the worktree. The fake sync
+	// drops b and c, the paths a main index tracks beyond the worktree's commit, and keeps a:
+	// that is the sync reconciling the snapshot to the worktree's tree, not a lost source.
+	const { staging } = seedSyncHarness(t, "seed-prune", 'printf \'%s\\n\' \'[{"path":"src/a.ts","language":"typescript","nodeCount":1}]\' > "$FAKE_PATHS"');
+	const report = await runCodegraphSeedSync(["sync", "-q"], staging, 10_000);
+	assert.deepEqual(report, { ok: true, removedEntries: false }, "entries dropped for files absent from the staging are prunes, not losses: the staged index validates");
+});
+
 test("runCodegraphSeedSync: a clean staging sync against the worktree's real sources reports no removal", async (t) => {
 	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
 	const { staging, seen } = seedSyncHarness(t, "seed-keep", '[ -f "$3/src/a.ts" ] && printf seen >> "$FAKE_SEEN"');
@@ -2077,6 +2281,9 @@ test("runCodegraphSeedSync: a sync that swaps one entry for another still report
 	// The staged index starts with {a,b,c}; the fake sync replaces c with d. The net count stays
 	// 3, but a tracked entry was dropped: identities decide, never the net file count.
 	const { staging } = seedSyncHarness(t, "seed-swap", 'printf \'%s\\n\' \'[{"path":"src/a.ts","language":"typescript","nodeCount":1},{"path":"src/b.ts","language":"typescript","nodeCount":1},{"path":"src/d.ts","language":"typescript","nodeCount":1}]\' > "$FAKE_PATHS"');
+	// src/c.ts exists in the worktree, so the dropped entry is a present source: the loss the
+	// report must name. An entry dropped for a file the worktree lacks is the prune case above.
+	writeFileSync(join(staging, "..", "..", "src", "c.ts"), "export const c = 1;\n");
 	const report = await runCodegraphSeedSync(["sync", "-q"], staging, 10_000);
 	assert.deepEqual(report, { ok: true, removedEntries: true }, "a same-count swap still dropped a tracked entry: the SeedSyncReport must say so");
 });
@@ -2399,6 +2606,31 @@ test("syncBeforeSearch: a live daemon syncs only; no daemon runs the same single
 		},
 	});
 	assert.deepEqual(deadCalls, ["sync -q"], "no live daemon: the lease holder refreshes with the sync alone");
+	});
+
+test("syncBeforeSearch: an unconfirmed teardown reaches the caller on the sync failure", async (t) => {
+	const cwd = dir(t, "search-teardown-unconfirmed");
+	const registry = dir(t, "search-teardown-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	type Failure = { stage: "lease" | "sync"; info: { daemonAlive: boolean; exitCode?: number | null; stderrTail?: string; teardownUnconfirmed?: boolean } };
+	const failures: Failure[] = [];
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		sleep: async () => {},
+		run: async (_args, _cwd, _timeoutMs, _onSpawn, onInfo) => {
+			onInfo?.({ ok: false, exitCode: null, teardownUnconfirmed: true });
+			return false;
+		},
+		onFailed: (stage, info) => failures.push({ stage, info }),
+	});
+	assert.equal(failures.length, 1, "one failure report for the daemon-live sync");
+	assert.equal(failures[0].stage, "sync");
+	assert.equal(failures[0].info.daemonAlive, true);
+	assert.equal(failures[0].info.exitCode, null, "a killed run reports no exit code");
+	assert.equal(failures[0].info.teardownUnconfirmed, true, "the caller can tell a writer may still be running");
 });
 
 test("syncBeforeSearch: a damaged sync lease reports a blocked refresh and never syncs past it", async (t) => {
@@ -2418,6 +2650,180 @@ test("syncBeforeSearch: a damaged sync lease reports a blocked refresh and never
 	});
 	assert.deepEqual(calls, [], "no unlock, no sync: nobody owns this refresh");
 	assert.deepEqual(failures, ["lease"], "the blocked lease is the reported stage");
+});
+
+test("syncBeforeSearch: beside a live daemon, another session's live sync lease means zero CLI calls", async (t) => {
+	const cwd = dir(t, "search-lease-adopt-hold");
+	const registry = dir(t, "search-lease-adopt-hold-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const locks = dir(t, "search-lease-adopt-hold-locks");
+	const now = Date.now();
+	writeFileSync(lockPathFor(cwd, "sync", locks), `${JSON.stringify({ kind: "sync", pid: process.pid, startedAt: now, expiresAt: now + 60_000, host: leaseHostIdentity() ?? undefined })}\n`);
+	const calls: string[] = [];
+	const failures: string[] = [];
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		locksDir: locks,
+		run: async (args) => {
+			calls.push(args.join(" "));
+			return true;
+		},
+		onFailed: (stage) => failures.push(stage),
+	});
+	assert.deepEqual(calls, [], "the live holder is syncing right now: this session runs nothing and answers its search");
+	assert.deepEqual(failures, [], "a skip is not a failure: the query proceeds against the current index");
+});
+
+test("syncBeforeSearch: beside a live daemon, a free sync lease is claimed, adopted by the sync child, and released", async (t) => {
+	const cwd = dir(t, "search-lease-claim");
+	const registry = dir(t, "search-lease-claim-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const locks = dir(t, "search-lease-claim-locks");
+	const calls: string[] = [];
+	// Read from inside the live job: this session's own claimed token, carrying the writer pid
+	// the run's onSpawn recorded. Captured into variables so a read failure surfaces in the
+	// assertions below instead of vanishing into the refresh's error swallow.
+	let holderPid: number | undefined;
+	let writerPid: number | undefined;
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		locksDir: locks,
+		run: async (args, _cwd, _timeoutMs, onSpawn) => {
+			onSpawn?.(999_999, false);
+			try {
+				const token = JSON.parse(readFileSync(lockPathFor(cwd, "sync", locks), "utf8")) as { pid?: number; writerPid?: number };
+				holderPid = token.pid;
+				writerPid = token.writerPid;
+			} catch {
+				// No readable lease under this run: the assertions below fail against the absence.
+			}
+			calls.push(args.join(" "));
+			return true;
+		},
+	});
+	assert.deepEqual(calls, ["sync -q"], "exactly one claimed refresh beside the live daemon");
+	assert.equal(holderPid, process.pid, "the refresh ran under this session's own claimed sync lease");
+	assert.equal(writerPid, 999_999, "the run's onSpawn recorded the sync child on the lease");
+	const after = tryAcquireSyncLease(cwd, locks);
+	assert.ok(after, "the lease was released after the refresh: a following acquisition succeeds immediately");
+	after?.release();
+});
+
+test("syncBeforeSearch: beside a live daemon, a sync lease with a dead holder is stale and the refresh reclaims it", async (t) => {
+	const cwd = dir(t, "search-lease-stale-dead");
+	const registry = dir(t, "search-lease-stale-dead-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const locks = dir(t, "search-lease-stale-dead-locks");
+	const exited = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+	assert.ok(typeof exited.pid === "number" && exited.pid > 0);
+	const tokenPath = lockPathFor(cwd, "sync", locks);
+	const now = Date.now();
+	writeFileSync(tokenPath, `${JSON.stringify({ kind: "sync", pid: exited.pid, startedAt: now, expiresAt: now + 60_000, host: leaseHostIdentity() ?? undefined })}\n`);
+	const calls: string[] = [];
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		locksDir: locks,
+		run: async (args) => {
+			calls.push(args.join(" "));
+			return true;
+		},
+	});
+	assert.deepEqual(calls, ["sync -q"], "a provably dead holder is stale: the refresh reclaims the lease and syncs exactly once");
+	assert.equal(existsSync(tokenPath), false, "the lease is released afterwards, not left readable at the reclaimed token");
+});
+
+test("syncBeforeSearch: beside a live daemon, a damaged sync lease does not suppress the refresh", async (t) => {
+	const cwd = dir(t, "search-lease-live-damaged");
+	const registry = dir(t, "search-lease-live-damaged-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const locks = dir(t, "search-lease-live-damaged-locks");
+	writeFileSync(lockPathFor(cwd, "sync", locks), "{not-json\n");
+	const calls: string[] = [];
+	const failures: string[] = [];
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		locksDir: locks,
+		run: async (args) => {
+			calls.push(args.join(" "));
+			return true;
+		},
+		onFailed: (stage) => failures.push(stage),
+	});
+	assert.deepEqual(calls, ["sync -q"], "a damaged token must not silently suppress a daemon-live session's refresh");
+	assert.deepEqual(failures, [], "the damaged lease harms nothing on this branch");
+});
+
+test("syncBeforeSearch: beside a live daemon, a lost sync lease claim runs nothing", async (t) => {
+	const cwd = dir(t, "search-lease-claim-lost");
+	const registry = dir(t, "search-lease-claim-lost-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const locks = dir(t, "search-lease-claim-lost-locks");
+	// Another session holds the per-path mutex (mid-recovery or mid-release): the lease reads
+	// free, but this session's claim must wait it out and lose instead of publishing beside it.
+	const mutexNow = Date.now();
+	writeFileSync(`${lockPathFor(cwd, "sync", locks)}.mutex`, `${JSON.stringify({ pid: process.pid, startedAt: mutexNow, expiresAt: mutexNow + 60_000 })}\n`);
+	const calls: string[] = [];
+	const failures: string[] = [];
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		locksDir: locks,
+		run: async (args) => {
+			calls.push(args.join(" "));
+			return true;
+		},
+		onFailed: (stage) => failures.push(stage),
+	});
+	assert.deepEqual(calls, [], "the winning session is syncing: this session runs nothing");
+	assert.deepEqual(failures, [], "a lost claim skips quietly, the same way a held-live verdict does");
+});
+
+test("syncBeforeSearch: beside a live daemon, an unconfirmed teardown holds the lease until the adopted writer is gone", async (t) => {
+	const cwd = dir(t, "search-teardown-hold");
+	const registry = dir(t, "search-teardown-hold-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const locks = dir(t, "search-teardown-hold-locks");
+	const writer = spawn(process.execPath, ["-e", "setTimeout(() => {}, 500)"], { stdio: "ignore" });
+	t.after(() => {
+		try {
+			process.kill(writer.pid, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	});
+	await syncBeforeSearch({
+		cwd,
+		registryDir: registry,
+		locksDir: locks,
+		sleep: async () => {},
+		run: async (_args, _cwd, _timeoutMs, onSpawn, onInfo) => {
+			onSpawn?.(writer.pid, false);
+			onInfo?.({ ok: false, exitCode: null, teardownUnconfirmed: true });
+			return false;
+		},
+	});
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "held-live", "the adopted writer's lease outlives the call: another session must not sync beside a writer it cannot see");
+	const deadline = Date.now() + 5_000;
+	while (readLeaseVerdict(lockPathFor(cwd, "sync", locks)) !== "free" && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the recovery released the lease once the writer pid was verified gone");
 });
 
 test("syncBeforeSearch: concurrent calls for one cwd coalesce into a single sync", async (t) => {
@@ -3374,6 +3780,207 @@ test("spawnCodegraph: POSIX spawns the plain argument vector and never consults 
 	assert.equal(recorded.resolutions, 0, "S11: the resolver is consulted on win32 only");
 	assert.deepEqual(recorded.calls, [{ command: "codegraph", args: ["sync", "-q"], options: { cwd: tmpdir(), env: process.env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] } }]);
 });
+/** A resolved macOS npm-shim fixture (S4): the platform bundle's node and entry script, with
+ * the leading flags the bundle's own bin/codegraph passes to its node. */
+const MAC_RESOLVED = {
+	node: "/fixture/node_modules/@colbymchenry/codegraph-darwin-arm64/node",
+	nodeArgs: ["--liftoff-only", "--disable-warning=ExperimentalWarning", "--max-semi-space-size=16"],
+	script: "/fixture/node_modules/@colbymchenry/codegraph-darwin-arm64/lib/dist/bin/codegraph.js",
+};
+
+/** Sets CODEGRAPH_HOST_PPID for the test's lifetime and restores the host's value after. */
+function withHostPpid(t: test.TestContext, value: string | undefined): void {
+	const previous = process.env.CODEGRAPH_HOST_PPID;
+	if (value === undefined) delete process.env.CODEGRAPH_HOST_PPID;
+	else process.env.CODEGRAPH_HOST_PPID = value;
+	t.after(() => {
+		if (previous === undefined) delete process.env.CODEGRAPH_HOST_PPID;
+		else process.env.CODEGRAPH_HOST_PPID = previous;
+	});
+}
+
+/** The first key whose value in `env` differs from the spawning process's environment plus
+ * `hostPid` under CODEGRAPH_HOST_PPID — undefined when there is none. Compared key by key so a
+ * mismatch names the key and never prints the environment's values. */
+function envMismatch(env: NodeJS.ProcessEnv | undefined, hostPid: string): string | undefined {
+	if (env === undefined) return "(no environment was handed to the spawn)";
+	const expected: NodeJS.ProcessEnv = { ...process.env, CODEGRAPH_HOST_PPID: hostPid };
+	for (const key of new Set([...Object.keys(expected), ...Object.keys(env)])) {
+		if (env[key] !== expected[key]) return key;
+	}
+	return undefined;
+}
+
+test("spawnCodegraph: a resolved macOS npm shim spawns the bundled node on the entry script with the launcher's leading flags", (t) => {
+	withHostPpid(t, undefined);
+	const { seam, calls } = recordingSeam("darwin", MAC_RESOLVED);
+	spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], seam);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].command, MAC_RESOLVED.node, "the bundled node starts the engine itself: no shim node, no sh launcher");
+	assert.deepEqual(calls[0].args, [...MAC_RESOLVED.nodeArgs, MAC_RESOLVED.script, "sync", "-q"], "the leading flags, then the entry script, then the CLI arguments");
+	assert.deepEqual({ ...calls[0].options, env: undefined }, { cwd: tmpdir(), env: undefined, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }, "every other option is the POSIX spawn's own");
+	assert.equal(envMismatch(calls[0].options.env, String(process.pid)), undefined, "the spawning process's environment plus the host pid the shim would have set");
+	assert.equal("shell" in calls[0].options, false, "the direct path never consults a shell");
+});
+
+test("spawnCodegraph: a direct macOS start keeps an inherited CODEGRAPH_HOST_PPID and replaces an empty one", (t) => {
+	withHostPpid(t, "4242");
+	const { seam, calls } = recordingSeam("darwin", MAC_RESOLVED);
+	spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], seam);
+	assert.ok(calls[0].options.env === process.env, "an inherited value rides today's environment object unchanged");
+	assert.equal(calls[0].options.env?.CODEGRAPH_HOST_PPID, "4242");
+	// An empty value is no host pid: the bundle's own launcher would have replaced it with one
+	// (`${CODEGRAPH_HOST_PPID:-$PPID}`), so the direct start sets one too.
+	process.env.CODEGRAPH_HOST_PPID = "";
+	spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], seam);
+	assert.equal(calls[1].options.env?.CODEGRAPH_HOST_PPID, String(process.pid));
+});
+
+test("spawnCodegraph: an unresolvable macOS shim keeps the launcher spawn exactly", () => {
+	const recorded = recordingSeam("darwin", null);
+	spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], recorded.seam);
+	assert.equal(recorded.calls.length, 1);
+	assert.equal(recorded.calls[0].command, "codegraph", "the launcher itself");
+	assert.deepEqual(recorded.calls[0].args, ["sync", "-q"]);
+	// The environment is masked here and compared by identity below: a deepEqual over it would
+	// print the whole environment with its values the moment it fails.
+	assert.deepEqual({ ...recorded.calls[0].options, env: undefined }, { cwd: tmpdir(), env: undefined, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }, "every other option is the POSIX spawn's own");
+	assert.ok(recorded.calls[0].options.env === process.env, "the launcher path keeps today's environment: the very object, never a copy");
+	assert.equal("shell" in recorded.calls[0].options, false, "the launcher path never consults a shell");
+});
+
+/** A line feed without an escape sequence, so the fixture scripts below stay transport-safe. */
+const SH_NL = String.fromCharCode(10);
+
+/** Sets CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS for the test's lifetime and restores the host's value after. */
+function withDaemonIdleTimeout(t: test.TestContext, value: string | undefined): void {
+	const previous = process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS;
+	if (value === undefined) delete process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS;
+	else process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS = value;
+	t.after(() => {
+		if (previous === undefined) delete process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS;
+		else process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS = previous;
+	});
+}
+
+/** A fake `codegraph` launcher that writes the idle timeout it was handed to the file FAKE_WARM_ENV
+ * names — `unset` when the variable is absent — and exits 0: the lock-loser shape. */
+const IDLE_REPORTING_LAUNCHER = ["#!/bin/sh", 'echo "${CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS-unset}" > "$FAKE_WARM_ENV"', "exit 0"].join(SH_NL) + SH_NL;
+
+/** Puts a fake `codegraph` launcher first on PATH for the test's lifetime: the warm-up's real
+ * spawn meets that launcher and no other. */
+function fakeLauncherOnPath(t: test.TestContext, name: string, script: string): void {
+	const bin = dir(t, name);
+	writeFileSync(join(bin, "codegraph"), script);
+	chmodSync(join(bin, "codegraph"), 0o755);
+	const previousPath = process.env.PATH;
+	process.env.PATH = `${bin}:${previousPath}`;
+	t.after(() => {
+		process.env.PATH = previousPath;
+	});
+}
+
+/** A file under the test's own temp directory that the fake launcher writes what it was handed
+ * to, named to it through FAKE_WARM_ENV for the test's lifetime. */
+function launcherReport(t: test.TestContext, name: string): string {
+	const file = join(dir(t, name), "seen.txt");
+	process.env.FAKE_WARM_ENV = file;
+	t.after(() => {
+		delete process.env.FAKE_WARM_ENV;
+	});
+	return file;
+}
+
+test("warmUpDaemonDetailed: the server the warm-up starts is handed the extension's idle floor", { timeout: 10_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	// F5: a warmed-up server kept the CLI's 300 s idle timeout and outlived its session by minutes
+	// at 200 MB and more. The extension lowers the floor on this one spawn, and the daemon's own
+	// timer then deregisters it 60 s after its last request, whatever ended the session.
+	withDaemonIdleTimeout(t, undefined);
+	const seen = launcherReport(t, "warm-idle-floor-seen");
+	fakeLauncherOnPath(t, "warm-idle-floor-bin", IDLE_REPORTING_LAUNCHER);
+	const outcome = await warmUpDaemonDetailed(dir(t, "warm-idle-floor"), false, 5_000, dir(t, "warm-idle-floor-registry"), undefined, 200);
+	assert.deepEqual(outcome, { ok: false }, "the reporting launcher is a lock loser with no winner: the warm-up fails, and only after the spawn ran");
+	assert.ok(existsSync(seen), "the warm-up really spawned the launcher");
+	// assert.ok, never assert.equal, on what the child saw: a mismatch must not print an environment value.
+	assert.ok(readFileSync(seen, "utf8") === "60000" + SH_NL, "the warm-up spawn carries CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS=60000, the extension's idle floor, which today's spawn does not pass");
+});
+
+test("warmUpDaemonDetailed: a CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS the environment already sets reaches the server unchanged, and an empty one is replaced by the floor", { timeout: 10_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	// The user's value wins, whatever it tells the CLI; an empty value is no setting at all.
+	withDaemonIdleTimeout(t, "4242");
+	const inherited = launcherReport(t, "warm-idle-inherited-seen");
+	fakeLauncherOnPath(t, "warm-idle-inherited-bin", IDLE_REPORTING_LAUNCHER);
+	const registry = dir(t, "warm-idle-inherited-registry");
+	await warmUpDaemonDetailed(dir(t, "warm-idle-inherited"), false, 5_000, registry, undefined, 200);
+	assert.ok(existsSync(inherited), "the first warm-up spawned the launcher");
+	assert.ok(readFileSync(inherited, "utf8") === "4242" + SH_NL, "the warm-up spawn carries the inherited CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS, not the floor");
+	process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS = "";
+	const empty = join(dirname(inherited), "seen-empty.txt");
+	process.env.FAKE_WARM_ENV = empty;
+	await warmUpDaemonDetailed(dir(t, "warm-idle-empty"), false, 5_000, registry, undefined, 200);
+	assert.ok(existsSync(empty), "the second warm-up spawned the launcher");
+	assert.ok(readFileSync(empty, "utf8") === "60000" + SH_NL, "an empty value is treated as unset: the floor is passed");
+});
+
+test("spawnCodegraph: a plain spawn passes no idle timeout of its own on any launcher path", (t) => {
+	// The floor belongs to the warm-up spawn alone: sync, init, seed, query and --version hand the
+	// child no CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS, so what they start keeps the CLI's own defaults.
+	withDaemonIdleTimeout(t, undefined);
+	for (const [platform, entry] of [["win32", RESOLVED], ["darwin", MAC_RESOLVED], ["darwin", null], ["linux", RESOLVED]] as const) {
+		const { seam, calls } = recordingSeam(platform, entry);
+		spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], seam);
+		assert.equal(calls.length, 1);
+		assert.ok(!("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS" in (calls[0].options.env ?? {})), `${platform}: the child is handed no idle timeout`);
+	}
+});
+
+test("warmUpDaemonDetailed: a direct macOS start hands the warm-up server the host pid and the idle floor", { timeout: 10_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	// The S4 direct start and the S5 floor meet on this one spawn: the bundled node still gets the
+	// host pid the shim would have set (T5), and now the idle timeout beside it. The fixture is the
+	// update suite's on-disk installation: a bin whose codegraph links to the launcher package's
+	// npm-shim.js beside the platform bundle, whose fake node writes what it was handed to the file
+	// FAKE_WARM_ENV names; the shim itself, if it ever ran, would write `shim` there.
+	withDaemonIdleTimeout(t, undefined);
+	withHostPpid(t, undefined);
+	const seen = launcherReport(t, "warm-direct-seen");
+	const root = dir(t, "warm-direct-installation");
+	const scope = join(root, "node_modules", "@colbymchenry");
+	const bin = join(root, "bin");
+	mkdirSync(join(scope, "codegraph"), { recursive: true });
+	mkdirSync(bin);
+	const shim = join(scope, "codegraph", "npm-shim.js");
+	writeFileSync(shim, ["#!/bin/sh", 'echo shim > "$FAKE_WARM_ENV"', "exit 0"].join(SH_NL) + SH_NL);
+	chmodSync(shim, 0o755);
+	symlinkSync(shim, join(bin, "codegraph"));
+	const bundle = join(scope, "codegraph-darwin-" + process.arch);
+	mkdirSync(join(bundle, "lib", "dist", "bin"), { recursive: true });
+	writeFileSync(join(bundle, "lib", "dist", "bin", "codegraph.js"), "// never executed: the fake node only writes what it was handed" + SH_NL);
+	const node = join(bundle, "node");
+	writeFileSync(node, ["#!/bin/sh", 'echo "host-ppid=$CODEGRAPH_HOST_PPID" > "$FAKE_WARM_ENV"', 'echo "idle=${CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS-unset}" >> "$FAKE_WARM_ENV"', "exit 0"].join(SH_NL) + SH_NL);
+	chmodSync(node, 0o755);
+	const previousPath = process.env.PATH;
+	process.env.PATH = bin + ":" + previousPath;
+	t.after(() => {
+		process.env.PATH = previousPath;
+	});
+	// The darwin spawn selection, on any POSIX host.
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	Object.defineProperty(process, "platform", { configurable: true, value: "darwin" });
+	t.after(() => Object.defineProperty(process, "platform", platform));
+	clearCodegraphResolveCache();
+	t.after(() => clearCodegraphResolveCache());
+	const outcome = await warmUpDaemonDetailed(dir(t, "warm-direct"), false, 5_000, dir(t, "warm-direct-registry"), undefined, 200);
+	assert.deepEqual(outcome, { ok: false }, "the fake node is a lock loser with no winner: the warm-up fails, and only after the spawn ran");
+	assert.ok(existsSync(seen), "the warm-up really spawned");
+	const report = readFileSync(seen, "utf8").split(SH_NL);
+	assert.ok(report[0] !== "shim", "the launcher itself never ran: the resolver's entry was started directly");
+	assert.ok(report[0] === "host-ppid=" + process.pid, "the direct start still sets the host pid the shim would have set (T5)");
+	assert.ok(report[1] === "idle=60000", "and the idle floor rides the same environment");
+});
+
 test("prepareReadiness: a version-changing update deletes .codegraph outright and a fresh init rebuilds it — no .codegraph.pre-update-reindex ever exists", async (t) => {
 	const cwd = dir(t, "update-delete");
 	writeDb(cwd);
@@ -3382,8 +3989,10 @@ test("prepareReadiness: a version-changing update deletes .codegraph outright an
 	const runs: string[] = [];
 	const indexDirAtInit: boolean[] = [];
 	const asideCopyAtInit: boolean[] = [];
+	const deferrals: unknown[] = [];
 	const result = await prepareReadiness(fakeInput(cwd, {
 		locksDir: dir(t, "update-delete-locks"),
+		onReindexDeferred: (reason) => deferrals.push(reason),
 		installCheck: noInstallCheck,
 		updateCheck: updatedCheck("1.6.3", "1.6.4"),
 		run: async (args) => {
@@ -3406,6 +4015,7 @@ test("prepareReadiness: a version-changing update deletes .codegraph outright an
 	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "no .codegraph.pre-update-reindex exists afterwards");
 	assert.equal(existsSync(join(cwd, ".codegraph", "daemon.log")), false, "the old folder's other artifacts went with it: the rebuilt folder holds only what the fresh init created");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the database is the fresh init's, not the old one moved back");
+	assert.deepEqual(deferrals, [], "a rebuild that ran defers nothing");
 });
 
 test("prepareReadiness: an update this session stops the project daemon, removes the whole .codegraph folder, and re-inits under the init lock", async (t) => {
@@ -3478,6 +4088,64 @@ test("prepareReadiness: an update this session stops the project daemon, removes
 	assert.deepEqual(events, [{ action: "init", ok: true, initAttempts: 1, update: { from: "1.6.3", to: "1.6.4" } }], "the onIndexed report says the reindex came from an update");
 	assert.deepEqual(daemonDeadAtRemoval, [true], "the daemon had already exited at the removal boundary: shutdown completed before .codegraph went, not merely before the flow returned");
 	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "no renamed-aside copy of the old folder exists afterwards: it was deleted outright");
+});
+
+test("prepareReadiness: an update stops a daemon only the project's pid file names before the index folder goes", async (t) => {
+	// The state report F2 caught: the registry holds no record while a daemon goes on serving, named
+	// only by the .codegraph/daemon.pid the CLI writes beside its socket. The stop takes the same
+	// discovery a search does, so the forced rebuild must not delete the index under this daemon either.
+	const cwd = dir(t, "update-reindex-pid-file");
+	writeDb(cwd);
+	writeFileSync(join(cwd, "package.json"), "{}");
+	const registry = dir(t, "update-reindex-pid-file-registry");
+	const socket = join(cwd, ".codegraph", "daemon.sock");
+	writeFileSync(socket, "");
+	// A real child holding the old database open, the shape liveDaemons answers true for; it records
+	// readiness once it is running, so the stop below meets a live daemon, not one still starting up.
+	const daemonReady = join(registry, "daemon.ready");
+	const daemonChild = spawn(process.execPath, ["-e", "const fs = require('node:fs'); fs.openSync(process.env.FAKE_DB, 'r'); fs.writeFileSync(process.env.FAKE_READY, 'x'); setInterval(() => {}, 1 << 30);"], { stdio: "ignore", env: { ...process.env, FAKE_DB: join(cwd, ".codegraph", "codegraph.db"), FAKE_READY: daemonReady } });
+	t.after(() => {
+		try {
+			process.kill(daemonChild.pid, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	});
+	fakePidFile(cwd, socket, daemonChild.pid);
+	const readyDeadline = Date.now() + 5_000;
+	while (!existsSync(daemonReady) && Date.now() < readyDeadline) {
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	assert.ok(existsSync(daemonReady), "the daemon opened the database and is running before the update runs");
+	const runs: string[] = [];
+	const daemonDeadAtRemoval: boolean[] = [];
+	const deferrals: unknown[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		locksDir: dir(t, "update-reindex-pid-file-locks"),
+		onReindexDeferred: (reason) => deferrals.push(reason),
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				// Sampled at the replacement init's start, right after the old folder went away.
+				try {
+					process.kill(daemonChild.pid, 0);
+					daemonDeadAtRemoval.push(false);
+				} catch {
+					daemonDeadAtRemoval.push(true);
+				}
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" }, "the forced reindex is an ordinary init for the rest of the flow");
+	assert.deepEqual(runs, ["init -y"], "no sync on the removed index: the re-init is the only command");
+	assert.deepEqual(deferrals, [], "a stop that was proved defers nothing");
+	assert.deepEqual(daemonDeadAtRemoval, [true], "the pid file's daemon had already exited at the removal boundary: the stop covers a daemon the registry does not name");
 });
 
 test("prepareReadiness: a completed update reindex is not replayed for the same project", async (t) => {
@@ -3668,6 +4336,7 @@ test("prepareReadiness: a delayed daemon shutdown delays the removal until the d
 
 test("prepareReadiness: an update check that ran without changing the binary version leaves everything alone", async (t) => {
 	const cwd = dir(t, "update-unchanged");
+	const deferrals: unknown[] = [];
 	writeDb(cwd);
 	writeFileSync(join(cwd, "package.json"), "{}\n");
 	const runs: string[] = [];
@@ -3675,6 +4344,7 @@ test("prepareReadiness: an update check that ran without changing the binary ver
 	const result = await prepareReadiness(fakeInput(cwd, {
 		installCheck: noInstallCheck,
 		updateCheck: updatedCheck("1.6.4", "1.6.4"),
+		onReindexDeferred: (reason) => deferrals.push(reason),
 		run: async (args) => {
 			runs.push(args.join(" "));
 			return true;
@@ -3685,6 +4355,7 @@ test("prepareReadiness: an update check that ran without changing the binary ver
 	assert.deepEqual(runs, ["sync -q"]);
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "nothing was deleted from the index folder");
 	assert.deepEqual(events, [{ action: "sync", ok: true, daemonAlive: false }], "no update rides the report");
+	assert.deepEqual(deferrals, [], "an update that is not due defers nothing");
 });
 
 test("prepareReadiness: a failed update check leaves the readiness flow unchanged", async (t) => {
@@ -3818,6 +4489,160 @@ test("prepareReadiness: an unconfirmed daemon shutdown keeps the index at its or
 	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "no rebuild follows an unproven shutdown: the index keeps its plan and the ordinary sync runs");
 	assert.deepEqual(runs, ["sync -q"], "no replacement init ran beside a daemon nobody proved gone");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index still lies at its original path with its original bytes");
+});
+
+test("prepareReadiness: an unreadable daemon registry is not proof of a shutdown — the index keeps its path", async (t) => {
+	const cwd = dir(t, "update-daemon-registry-unreadable");
+	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	// A regular file where the registry directory belongs: readdirSync answers ENOTDIR for every
+	// user, where a permission fixture would prove nothing when the suite runs as root. No session
+	// can then say which daemons this project has, so the stop's empty answer is not evidence.
+	const registry = join(dir(t, "update-daemon-registry-unreadable-holder"), "not-a-directory");
+	writeFileSync(registry, "");
+	const locks = dir(t, "update-daemon-registry-unreadable-locks");
+	const runs: string[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		locksDir: locks,
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "a registry nobody could read never confirms a shutdown: the index keeps its plan and the ordinary sync runs");
+	assert.deepEqual(runs, ["sync -q"], "no replacement init ran on the strength of a registry nobody could read");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index still lies at its original path with its original bytes");
+	assert.equal(existsSync(join(cwd, ".codegraph")), true, "the index folder was not deleted under an unproven shutdown");
+	// The deferral counted as no rebuild and released both fences: the same update reindexes on the
+	// next pass once a registry can be read, through the very locks the skipped pass had taken —
+	// which also proves the skipped pass wrote no completion record the retry could mistake for done.
+	const retried = await prepareReadiness(fakeInput(cwd, {
+		registryDir: dir(t, "update-daemon-registry-unreadable-retry-registry"),
+		locksDir: locks,
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+	}));
+	assert.deepEqual(retried, { action: "init", ok: true, warm: "ok" }, "the deferred pass recorded no rebuild and left no lease behind: the next readable pass reindexes");
+	assert.deepEqual(runs, ["sync -q", "init -y"], "the retry runs the replacement init on the rebuilt index, and nothing else");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the retried rebuild replaced the index");
+});
+
+test("prepareReadiness: a pass that declines the rebuild over an unreadable daemon registry reports the deferral", async (t) => {
+	const cwd = dir(t, "update-defer-registry-unreadable");
+	writeDb(cwd);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	// The same regular-file-at-the-registry-path shape the unreadable-registry fixture pins:
+	// readdirSync answers ENOTDIR for every user, so no session can say which daemons exist.
+	const registry = join(dir(t, "update-defer-registry-holder"), "not-a-directory");
+	writeFileSync(registry, "");
+	const runs: string[] = [];
+	const deferrals: unknown[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		locksDir: dir(t, "update-defer-registry-locks"),
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+		onReindexDeferred: (reason) => deferrals.push(reason),
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "the pass declined the rebuild: the index keeps its plan and the ordinary sync runs");
+	assert.deepEqual(runs, ["sync -q"], "no replacement init ran on the strength of a registry nobody could read");
+	assert.deepEqual(deferrals, ["daemon-registry-unreadable"], "the deferral is reported exactly once with the registry reason");
+});
+
+test("prepareReadiness: a pass that declines the rebuild over an unproved daemon stop reports the deferral", async (t) => {
+	const cwd = dir(t, "update-defer-daemon-unconfirmed");
+	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const registry = dir(t, "update-defer-daemon-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	// The same live-daemon fixture the unconfirmed-shutdown test pins: a real child that
+	// holds the database open, matched with a tree-kill seam that answers unconfirmed and
+	// delivers no signal, on every host.
+	const daemonReady = join(registry, "daemon.ready");
+	const daemonChild = spawn(process.execPath, ["-e", "const fs = require('node:fs'); fs.openSync(process.env.FAKE_DB, 'r'); fs.writeFileSync(process.env.FAKE_READY, 'x'); setInterval(() => {}, 1 << 30);"], { stdio: "ignore", env: { ...process.env, FAKE_DB: join(cwd, ".codegraph", "codegraph.db"), FAKE_READY: daemonReady } });
+	t.after(() => {
+		try {
+			process.kill(daemonChild.pid, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	});
+	fakeRegistryRecord(registry, cwd, socket, daemonChild.pid);
+	const readyDeadline = Date.now() + 5_000;
+	while (!existsSync(daemonReady) && Date.now() < readyDeadline) {
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	assert.ok(existsSync(daemonReady), "the stubborn daemon opened the database and is running before the update runs");
+	setTreeKillSeamForTests({
+		platform: () => "win32",
+		windowsKill: (_pid, onKilled) => onKilled(false),
+	});
+	t.after(() => setTreeKillSeamForTests(undefined));
+	const runs: string[] = [];
+	const deferrals: unknown[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		locksDir: dir(t, "update-defer-daemon-locks"),
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+		onReindexDeferred: (reason) => deferrals.push(reason),
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "the pass declined the rebuild: the index keeps its plan and the ordinary sync runs");
+	assert.deepEqual(runs, ["sync -q"], "no replacement init ran beside a daemon nobody proved gone");
+	assert.deepEqual(deferrals, ["daemon-stop-unconfirmed"], "the deferral is reported exactly once with the unproved-stop reason");
+});
+
+test("prepareReadiness: an absent daemon registry still proves a shutdown — nothing was ever registered to stop", async (t) => {
+	const cwd = dir(t, "update-daemon-registry-absent");
+	writeDb(cwd);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	// Absence is proof: a registry directory that was never created has no daemon to find, so the
+	// fail-closed reading above must not turn a daemonless machine into one that never reindexes.
+	const registry = join(dir(t, "update-daemon-registry-absent-holder"), "never-created");
+	const runs: string[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		locksDir: dir(t, "update-daemon-registry-absent-locks"),
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" }, "an absent registry confirms the shutdown and the forced reindex runs");
+	assert.deepEqual(runs, ["init -y"], "the re-index is the only command: the deleted index needs no sync");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the removed folder");
 });
 
 test("prepareReadiness: an unconfirmed daemon stop skips the delete and records nothing, so the next pass rebuilds once the shutdown is provable", async (t) => {
@@ -4010,6 +4835,7 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
 	writeFileSync(join(cwd, "package.json"), "{}\n");
 	const locks = dir(t, "update-refresh-fence-locks");
+	const deferrals: unknown[] = [];
 	// Session B's daemonless refresh: the sync lease is held with its sync child already
 	// dispatched and no CodeGraph writer lock created yet — the exact window where nothing may
 	// delete the index folder out from under the running sync.
@@ -4025,6 +4851,7 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 			runs.push(args.join(" "));
 			return true;
 		},
+		onReindexDeferred: (reason) => deferrals.push(reason),
 	}));
 	assert.deepEqual(first, { action: "sync", ok: true, warm: "skipped" }, "the rebuild deferred: the live refresh reads as held-live and the warm-up stands down");
 	assert.deepEqual(runs, [], "nothing ran under the refresh: no replacement init, no competing sync");
@@ -4043,10 +4870,12 @@ test("prepareReadiness: an in-flight daemonless refresh defers the forced reinde
 			}
 			return true;
 		},
+		onReindexDeferred: (reason) => deferrals.push(reason),
 	}));
 	assert.deepEqual(second, { action: "init", ok: true, warm: "ok" }, "with no refresh owning the project the forced rebuild proceeds");
 	assert.deepEqual(runs, ["init -y"], "the deferred rebuild ran exactly its replacement init");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the old index");
+	assert.deepEqual(deferrals, [], "fence contention defers nothing, and a rebuild that ran defers nothing");
 });
 
 test("prepareReadiness: a version-changing update whose init lease another live session holds removes nothing and records no rebuild", async (t) => {
@@ -4060,6 +4889,7 @@ test("prepareReadiness: a version-changing update whose init lease another live 
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
 	writeFileSync(join(cwd, "package.json"), "{}\n");
 	const locks = dir(t, "update-lease-foreign-locks");
+	const deferrals: unknown[] = [];
 	const initLock = lockPathFor(cwd, "init", locks);
 	writeFileSync(initLock, JSON.stringify({ kind: "init", pid: process.pid, startedAt: Date.now(), expiresAt: Date.now() + 600_000 }));
 	assert.equal(readLeaseVerdict(initLock), "held-live", "the fixture: another session's init lease is live");
@@ -4071,6 +4901,7 @@ test("prepareReadiness: a version-changing update whose init lease another live 
 		locksDir: locks,
 		installCheck: noInstallCheck,
 		updateCheck: update,
+		onReindexDeferred: (reason) => deferrals.push(reason),
 		run: async (args) => {
 			runs.push(args.join(" "));
 			if (args[0] === "init") {
@@ -4089,6 +4920,7 @@ test("prepareReadiness: a version-changing update whose init lease another live 
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the index bytes never moved");
 	assert.equal(readLeaseVerdict(initLock), "held-live", "the foreign init lease is never stolen");
 	assert.deepEqual(events, [{ action: "sync", ok: true, daemonAlive: false }], "no update rides the report: nothing was rebuilt");
+	assert.deepEqual(deferrals, [], "lock contention defers nothing: another session owning index creation is ordinary concurrency");
 	// The other session's init ended and its token is gone. The update check replays the same
 	// from/to on every pass, so a rebuild recorded by the pass above would be replayed as done;
 	// instead the next pass takes the lease and runs the delete and the fresh init it deferred.
@@ -4103,6 +4935,7 @@ test("prepareReadiness: a version-changing update whose init lease another live 
 		{ action: "init", ok: true, initAttempts: 1, update: { from: "1.6.3", to: "1.6.4" } },
 	], "the update rides the report of the pass that rebuilt, not of the one that stood down");
 	assert.equal(readLeaseVerdict(initLock), "free", "the init lease is released once the rebuild ends");
+	assert.deepEqual(deferrals, [], "the pass that rebuilt is silent: nothing fires when the rebuild runs");
 });
 
 test("prepareReadiness: a failed delete fails open: both leases go back and the ordinary sync runs", async (t) => {
@@ -4158,6 +4991,60 @@ test("prepareReadiness: a failed delete fails open: both leases go back and the 
 	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "the failed delete fails open onto the ordinary plan: the existing index is synced and warmed");
 	assert.deepEqual(runs, ["sync -q"], "the ordinary sync runs");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "old-index", "the old index bytes never moved");
+});
+
+test("prepareReadiness: a pass that declines the rebuild over a failed index removal reports the deferral", async (t) => {
+	// The same undeletable-folder fixture the failed-delete test pins: a POSIX directory mode
+	// the process cannot unlink inside.
+	if (process.platform === "win32") return t.skip("the undeletable-folder fixture is a POSIX directory mode");
+	let unlinkDenied = false;
+	const probe = mkdtempSync(join(tmpdir(), "gentle-codegraph-readiness-delete-probe-"));
+	mkdirSync(join(probe, ".codegraph"));
+	writeFileSync(join(probe, ".codegraph", "codegraph.db"), "index");
+	chmodSync(join(probe, ".codegraph"), 0o500);
+	try {
+		rmSync(join(probe, ".codegraph"), { recursive: true, force: true });
+	} catch {
+		unlinkDenied = true;
+	}
+	try {
+		chmodSync(join(probe, ".codegraph"), 0o755);
+	} catch {
+		/* root removed the probed folder outright */
+	}
+	rmSync(probe, { recursive: true, force: true });
+	if (!unlinkDenied) return t.skip("this process can unlink inside a chmod-500 directory (root or another DAC-bypass context): the failed-delete path cannot be exercised");
+	const cwd = mkdtempSync(join(tmpdir(), "gentle-codegraph-readiness-update-defer-delete-"));
+	t.after(() => {
+		try {
+			chmodSync(join(cwd, ".codegraph"), 0o755);
+		} catch {
+			/* already removed */
+		}
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	writeDb(cwd);
+	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "old-index");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	chmodSync(join(cwd, ".codegraph"), 0o500);
+	const locks = dir(t, "update-defer-delete-locks");
+	const runs: string[] = [];
+	const deferrals: unknown[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		locksDir: locks,
+		installCheck: noInstallCheck,
+		updateCheck: updatedCheck("1.6.3", "1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+		onReindexDeferred: (reason) => deferrals.push(reason),
+	}));
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "init", locks)), "free", "the lease the failed delete took is released at once");
+	assert.equal(readLeaseVerdict(lockPathFor(cwd, "sync", locks)), "free", "the sync-lease fence goes back with it");
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "the pass declined the rebuild: the failed delete fails open onto the ordinary plan");
+	assert.deepEqual(runs, ["sync -q"], "the ordinary sync runs");
+	assert.deepEqual(deferrals, ["index-removal-failed"], "the deferral is reported exactly once with the removal reason");
 });
 
 test("prepareReadiness: an unconfirmed replacement-init teardown holds the reindex fences until the writer is proved gone", async (t) => {

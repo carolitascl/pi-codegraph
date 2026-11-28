@@ -11,7 +11,7 @@ import { clearCodegraphResolveCache, resolveCodegraphShimState } from "../src/li
 import { MAX_REPLY_CHARS, resetDaemonRegistryMemo, type DaemonCallResult } from "../src/lib/codegraph-daemon.ts";
 import { acquireInitLock, leaseHostIdentity, leaseMachineIdentity, lockPathFor } from "../src/lib/codegraph-lease.ts";
 import type { EnsureExposureIo } from "../src/lib/codegraph-mcp-exposure.ts";
-import { INIT_RETRY_COUNT, SYNC_RETRY_DELAY_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
+import { GROUP_GONE_CAP_MS, INIT_RETRY_COUNT, KILL_ESCALATE_MS, SYNC_RETRY_DELAY_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, maybeRewarm, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
 import codeGraphTools, {
 	armCodegraphEntryResolverForTest,
 	armCodegraphExecForTest,
@@ -30,6 +30,7 @@ import codeGraphTools, {
 	awaitSearchSync,
 	warmNotice,
 	indexStartNotice,
+	reindexDeferredNotice,
 	indexedNotice,
 	START_NOTICE_DELAY_MS,
 	SYNC_FRESH_WINDOW_MS,
@@ -142,6 +143,15 @@ function withPlatform(t: test.TestContext, platform: string): void {
 	const previous = process.platform;
 	Object.defineProperty(process, "platform", { configurable: true, value: platform });
 	t.after(() => Object.defineProperty(process, "platform", { configurable: true, value: previous }));
+}
+
+/** Registers one test per platform, titled `<platform>: <title>`: the sync freshness window is
+ * one rule on win32, linux and darwin (S1), so a window test proves it on all three wherever
+ * the suite runs. The body pins the platform itself through withPlatform. */
+function testOnEveryPlatform(title: string, body: (t: test.TestContext, platform: "win32" | "linux" | "darwin") => Promise<void>): void {
+	for (const platform of ["win32", "linux", "darwin"] as const) {
+		test(`${platform}: ${title}`, async (t) => body(t, platform));
+	}
 }
 
 /** The endpoint a test daemon binds on the native platform: on Windows the daemon's IPC is a
@@ -408,6 +418,251 @@ test("a hung CLI query fallback is bounded by the query timeout, not the user's 
 	assert.ok(elapsed < 500, `the hung CLI fallback must be bounded by the query timeout, took ${elapsed} ms`);
 	assert.ok(fallbackStartedAt !== undefined && fallbackStartedAt - started < 2_000, "the CLI fallback actually started before the caller's deadline");
 	assert.ok(abortSeenAt !== undefined && abortSeenAt - started < 2_000, "the CLI fallback received its abort signal before the caller's deadline");
+});
+
+/** A real fake `codegraph`, first on PATH for the test's lifetime — the POSIX fake-bin pattern
+ * the readiness suite uses — so the REAL runner spawns it: the armed exec seam would replace the
+ * spawn and hide the teardown. The script publishes its own pid to FAKE_PIDFILE; the hook ends
+ * the fake by that pid before its directory goes, so a failed assertion never leaks it. */
+function armFakeCodegraph(t: test.TestContext, name: string, script: string): { bin: string; pidFile: string } {
+	const bin = realpathSync(mkdtempSync(join(tmpdir(), `gentle-pi-codegraph-${name}-`)));
+	const pidFile = join(bin, "child.pid");
+	writeFileSync(join(bin, "codegraph"), script);
+	chmodSync(join(bin, "codegraph"), 0o755);
+	const previousPath = process.env.PATH;
+	process.env.FAKE_PIDFILE = pidFile;
+	process.env.PATH = `${bin}:${previousPath}`;
+	t.after(() => {
+		killFakePid(fakePidFromFile(pidFile));
+		rmSync(bin, { recursive: true, force: true });
+		process.env.PATH = previousPath;
+		delete process.env.FAKE_PIDFILE;
+	});
+	return { bin, pidFile };
+}
+
+/** The pid an armed fake published, or undefined until its file holds a positive integer: the
+ * file can be read between its truncation and the write that names the pid. */
+function fakePidFromFile(pidFile: string): number | undefined {
+	if (!existsSync(pidFile)) return undefined;
+	const pid = Number(readFileSync(pidFile, "utf8").trim());
+	return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+/** Ends a fake by the pid it published; a pid never read as a positive integer names nothing. */
+function killFakePid(pid: number | undefined): void {
+	if (pid === undefined) return;
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch {
+		/* already gone */
+	}
+}
+
+/** The pid an armed fake published, polled for a moment so a search still in flight has spawned
+ * and announced it. */
+async function publishedFakePid(pidFile: string): Promise<number> {
+	// A cold or loaded runtime can take a few hundred ms to start the fake — the process's first
+	// async spawn is the slowest — so the wait is long enough that a slow start never masks the
+	// assertions below.
+	const deadline = Date.now() + 10_000;
+	for (;;) {
+		const pid = fakePidFromFile(pidFile);
+		if (pid !== undefined) return pid;
+		assert.ok(Date.now() < deadline, "the fake spawned and published its pid");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+/** The errno of a signal-0 probe on pid, or undefined while the pid still answers: only ESRCH
+ * proves it gone. */
+function signalZeroErrno(pid: number): string | undefined {
+	try {
+		process.kill(pid, 0);
+		return undefined;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code;
+	}
+}
+
+test("a CLI fallback child that ignores SIGTERM is dead when the search returns its timeout (F7)", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	// trap '' TERM: the shell and every sleep it runs survive the abort's SIGTERM, so only the
+	// SIGKILL escalation can end it — the child scenario S8c caught alive after its search returned.
+	const { bin, pidFile } = armFakeCodegraph(t, "fallback-term-ignore", `#!/bin/sh
+trap '' TERM
+echo "$$" > "$FAKE_PIDFILE"
+while :; do sleep 0.2; done
+
+	`);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	// Small against the 180 s default, yet wide enough for the fake to be up and immune before the
+	// timeout fires: this runtime's first async spawn of a process can take a few hundred ms to
+	// reach the script's first line, and a SIGTERM landing before the trap would end the fake
+	// before it ever published its pid.
+	const queryTimeoutMs = 1_000;
+	const started = Date.now();
+	const search = createCodeGraphTool(undefined, { ...cliFallbackSearch, queryTimeoutMs }).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+	// Sampled in the promise's first reaction, so at the settlement itself: a probe taken after
+	// the await could observe a death that landed only after the search had returned.
+	let fakePid: number | undefined;
+	let pidErrnoAtReturn: string | undefined;
+	const sampled = search.then((result) => {
+		pidErrnoAtReturn = fakePid === undefined ? "unspawned" : signalZeroErrno(fakePid);
+		return result;
+	});
+	fakePid = await publishedFakePid(pidFile);
+	assert.ok(Date.now() - started < queryTimeoutMs, `premise: the fake published its pid before the timeout could fire, ${Date.now() - started} ms in`);
+	const argumentsOfRunningProcesses = (): string => spawnSync("ps", ["-axo", "args="], { encoding: "utf8" }).stdout;
+	assert.ok(argumentsOfRunningProcesses().includes(bin), "premise: the running fake is listed under its script path");
+	const result = await sampled;
+	const elapsed = Date.now() - started;
+	assert.match(result.content[0].text, /CodeGraph failed to run/);
+	assert.equal((result.details as { status?: string }).status, "failed");
+	assert.equal(pidErrnoAtReturn, "ESRCH", "the fake's pid answers ESRCH the moment the search returns its timeout");
+	// SIGTERM is ignored, so the death cannot precede the SIGKILL that ends the escalation grace —
+	// and it never outlives the query timeout plus the escalation cap (the margin is scheduling slack).
+	assert.ok(elapsed >= queryTimeoutMs + KILL_ESCALATE_MS, `the search returned only after the SIGKILL past the SIGTERM grace: ${elapsed} ms`);
+	assert.ok(elapsed < queryTimeoutMs + KILL_ESCALATE_MS + GROUP_GONE_CAP_MS + 1_000, `the search stayed inside the query timeout plus the escalation cap: ${elapsed} ms`);
+	assert.ok(!argumentsOfRunningProcesses().includes(bin), `no process runs the fake ${bin} once the search returned`);
+});
+
+test("a CLI fallback child that obeys SIGTERM ends the search at its close, with no kill escalation", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	// trap 'exit 0' TERM: the fake answers the abort's SIGTERM with a clean exit, so its close
+	// lands inside the escalation grace — the grace and the SIGKILL exist for a child that
+	// survives its SIGTERM only, and an obedient one keeps the search at its query timeout.
+	const { pidFile } = armFakeCodegraph(t, "fallback-term-obey", `#!/bin/sh
+trap 'exit 0' TERM
+echo "$$" > "$FAKE_PIDFILE"
+while :; do sleep 0.1; done
+
+	`);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const queryTimeoutMs = 200;
+	const started = Date.now();
+	const search = createCodeGraphTool(undefined, { ...cliFallbackSearch, queryTimeoutMs }).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+	const fakePid = await publishedFakePid(pidFile);
+	const result = await search;
+	const elapsed = Date.now() - started;
+	assert.match(result.content[0].text, /CodeGraph failed to run/);
+	assert.equal((result.details as { status?: string }).status, "failed");
+	assert.ok(elapsed >= queryTimeoutMs, `the obedient child still ends the search at its query timeout: ${elapsed} ms`);
+	assert.ok(elapsed < queryTimeoutMs + KILL_ESCALATE_MS, `a child that closed inside the grace settles at its close, never at the SIGKILL: ${elapsed} ms`);
+	assert.equal(signalZeroErrno(fakePid), "ESRCH", "the obedient child is gone when the search returns");
+});
+
+test("a caller-aborted search whose CLI fallback child ignores SIGTERM fails with the abort and the child is dead at return", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	// trap "" TERM: the child survives the abort SIGTERM, so only the shared escalation can end it.
+	const { pidFile } = armFakeCodegraph(t, "fallback-abort-term-ignore", `#!/bin/sh
+trap "" TERM
+echo "$$" > "$FAKE_PIDFILE"
+while :; do sleep 0.2; done
+
+	`);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const caller = new AbortController();
+	const search = createCodeGraphTool(undefined, { ...cliFallbackSearch, queryTimeoutMs: 30_000 }).execute("test", symbolQuery, caller.signal, undefined, { cwd } as ExtensionContext);
+	const fakePid = await publishedFakePid(pidFile);
+	assert.equal(signalZeroErrno(fakePid), undefined, "premise: the fake is alive before the abort");
+	const abortedAt = Date.now();
+	caller.abort();
+	const result = await search;
+	const elapsed = Date.now() - abortedAt;
+	assert.match(result.content[0].text, /CodeGraph failed to run/);
+	assert.equal((result.details as { status?: string }).status, "failed");
+	assert.ok(elapsed >= KILL_ESCALATE_MS, `the aborted search returned only after the SIGKILL past the SIGTERM grace: ${elapsed} ms`);
+	assert.ok(elapsed < KILL_ESCALATE_MS + GROUP_GONE_CAP_MS + 1_000, `the aborted search stayed inside the escalation cap: ${elapsed} ms`);
+	assert.equal(signalZeroErrno(fakePid), "ESRCH", "the SIGTERM-ignoring child is dead once the aborted search returns");
+});
+
+test("a real CLI fallback child that exits non-zero settles the search at once with the standard failure", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	armFakeCodegraph(t, "fallback-exit-nonzero", `#!/bin/sh
+echo "boom on stderr" >&2
+exit 3
+
+	`);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const started = Date.now();
+	const result = await createCodeGraphTool(undefined, { ...cliFallbackSearch, queryTimeoutMs: 30_000 }).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+	const elapsed = Date.now() - started;
+	assert.match(result.content[0].text, /CodeGraph failed to run/);
+	assert.equal((result.details as { status?: string }).status, "failed");
+	assert.ok(elapsed < KILL_ESCALATE_MS, `a non-zero exit settles at its close, never at the escalation grace: ${elapsed} ms`);
+});
+
+test("a real CLI fallback with no codegraph on PATH settles at once as unavailable", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	// git stays reachable from the system directories while codegraph, a user install, is not.
+	const previousPath = process.env.PATH;
+	process.env.PATH = "/usr/bin:/bin";
+	t.after(() => { process.env.PATH = previousPath; });
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const started = Date.now();
+	const result = await createCodeGraphTool(undefined, { ...cliFallbackSearch, queryTimeoutMs: 30_000 }).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+	const elapsed = Date.now() - started;
+	assert.match(result.content[0].text, /CodeGraph is unavailable/);
+	assert.equal((result.details as { status?: string }).status, "unavailable");
+	assert.ok(elapsed < KILL_ESCALATE_MS, `a missing binary settles at once, never at the escalation grace: ${elapsed} ms`);
+});
+
+test("a search at search time in an indexed workspace with no codegraph on PATH answers through a live daemon, and fails cleanly without one", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX PATH harness");
+	withoutChildEnv(t);
+	// The live-daemon refresh claims a cross-session lease: it must live in the test's own scratch.
+	withTempHome(t);
+	// git stays reachable from the system directories while codegraph, a user install, is not:
+	// a search at search time needs no binary while a daemon serves, and consults neither the
+	// install nor the update check that would look for it — both belong to session start (S3).
+	const previousPath = process.env.PATH;
+	process.env.PATH = "/usr/bin:/bin";
+	t.after(() => { process.env.PATH = previousPath; });
+	const checks = armNoInstallChecks(t);
+	// The registry dir rides the tool option: a runner that snapshots homedir() at process
+	// start never sees a HOME redirect made inside the test.
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-nopath-sockhome-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const registryDir = join(home, ".codegraph", "daemons");
+	mkdirSync(registryDir, { recursive: true });
+	t.after(() => resetDaemonRegistryMemo());
+	const tool = createCodeGraphTool(undefined, { registryDir, warm: async () => false, rewarm: noRewarm, syncRun: syncNothing });
+
+	// With a live daemon the search is served over its socket: the missing binary never matters.
+	const served = workspace(t);
+	await writeIndex(["init", served], { cwd: served, maxBuffer: 1 });
+	const socketPath = nativeSocketPath(home);
+	const server = fakeDaemonServer();
+	await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	writeFileSync(join(registryDir, "record.json"), JSON.stringify({ root: served, socketPath, startedAt: 1, pid: process.pid }));
+	resetDaemonRegistryMemo();
+	const answered = await tool.execute("test", symbolQuery, undefined, undefined, { cwd: served } as ExtensionContext);
+	assert.deepEqual(answered.content, [{ type: "text", text: "daemon answer" }], "the search is answered through the live daemon");
+	assert.equal((answered.details as { viaDaemon?: boolean }).viaDaemon, true, "no CLI process took part");
+
+	// Without a daemon the real runner must spawn codegraph, which is not there: the search
+	// settles at once as unavailable, never as a timeout or a crash.
+	const bare = workspace(t);
+	await writeIndex(["init", bare], { cwd: bare, maxBuffer: 1 });
+	const started = Date.now();
+	const failed = await tool.execute("test", symbolQuery, undefined, undefined, { cwd: bare } as ExtensionContext);
+	const elapsed = Date.now() - started;
+	assert.match(failed.content[0].text, /CodeGraph is unavailable/);
+	assert.equal((failed.details as { status?: string }).status, "unavailable");
+	assert.ok(elapsed < KILL_ESCALATE_MS, `a missing binary settles at once, never at the escalation grace: ${elapsed} ms`);
+	assert.equal(checks.installs() + checks.updates(), 0, "a search at search time consults neither check, with or without a daemon");
 });
 
 test("a caller-aborted search stops paying for daemon attempts instead of running out the budget", async (t) => {
@@ -1062,6 +1317,59 @@ test("the default query path speaks codegraph_search over the socket: the name t
 	assert.deepEqual(calls, [{ name: "codegraph_search", args: { query: "symbol", limit: 4 } }], "the query operation speaks the daemon's registered codegraph_search tool");
 });
 
+test("a daemon only the project's pid file names serves the search: no re-warm spawn, no CLI fallback (F2)", async (t) => {
+	withoutChildEnv(t);
+	// The live-daemon sync path claims a cross-session lease: it must live in the test's own scratch.
+	withTempHome(t);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	// The registry stays empty: the daemon is named by the .codegraph/daemon.pid the CLI writes beside
+	// its socket, the state report F2 caught, where every search answered "unavailable" from the daemon
+	// path, spawned a doomed serve --mcp -p re-warm and fell back to the CLI.
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-pidfile-sockhome-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const registryDir = join(home, ".codegraph", "daemons");
+	mkdirSync(registryDir, { recursive: true });
+	const socketPath = nativeSocketPath(home);
+	const server = fakeDaemonServer();
+	await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	writeFileSync(join(cwd, ".codegraph", "daemon.pid"), JSON.stringify({ pid: process.pid, version: "fixture", socketPath, startedAt: 1 }));
+	// The registry dir rides the tool option: a runner that snapshots homedir() at process
+	// start never sees a HOME redirect made inside the test.
+	t.after(() => resetDaemonRegistryMemo());
+	resetDaemonRegistryMemo();
+	
+	const rewarmWarms: string[] = [];
+	let warmCalls = 0;
+	let runnerCalls = 0;
+	const tool = createCodeGraphTool(async () => {
+		runnerCalls += 1;
+		return { stdout: "cli", stderr: "" };
+	}, {
+		registryDir,
+		// The production lazy re-warm decision, with the serve --mcp -p it would spawn counted in its place.
+		rewarm: (project) => maybeRewarm(project, async (daemonProject) => {
+			rewarmWarms.push(daemonProject);
+			return true;
+		}, registryDir),
+		warm: async () => {
+			warmCalls += 1;
+			return true;
+		},
+		syncRun: syncNothing,
+		// daemonExplore stays at its default: the production queryViaDaemon is the code under test.
+	});
+	
+	const result = await tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, { cwd } as ExtensionContext);
+	
+	assert.deepEqual(result.content, [{ type: "text", text: "daemon answer" }], "the search is answered through the pid file's daemon");
+	assert.equal((result.details as { viaDaemon?: boolean }).viaDaemon, true);
+	assert.deepEqual(rewarmWarms, [], "the daemon is alive, so the lazy re-warm spawns no serve --mcp -p");
+	assert.equal(warmCalls, 0, "no warm-up stands between two daemon attempts");
+	assert.equal(runnerCalls, 0, "no CLI fallback process is spawned");
+});
+
 test("CodeGraph tool registration exposes a single constrained custom tool", () => {
 	const tools: Array<{ name: string; renderShell?: string; description?: string; promptSnippet?: string; promptGuidelines?: string[]; parameters: Record<string, unknown> }> = [];
 	const pi = {
@@ -1100,8 +1408,9 @@ test("CodeGraph tool registration exposes a single constrained custom tool", () 
 	assert.ok(guidelines.some((guideline) => /never run codegraph init or codegraph index from bash while an index exists/i.test(guideline)), "no bash re-index while an index exists");
 });
 
-test("every search awaits its own refresh; only the search-window caches reset per prompt", async (t) => {
+testOnEveryPlatform("the first search of a prompt syncs and a later one inside the freshness window is served by it; only the search-window caches reset per prompt", async (t, platform) => {
 	withoutChildEnv(t);
+	withPlatform(t, platform);
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	const pi = {
 		registerTool() {
@@ -1126,13 +1435,8 @@ test("every search awaits its own refresh; only the search-window caches reset p
 	};
 	const ctx = { cwd } as ExtensionContext;
 	assert.equal(await awaitSearchSync(cwd, ctx, syncRun), true);
-	if (process.platform === "win32") {
-		assert.equal(await awaitSearchSync(cwd, ctx, syncRun), false, "win32 serves a search inside the freshness window from the last settled sync (S11)");
-		assert.deepEqual(calls, [["sync", "-q"]]);
-	} else {
-		assert.equal(await awaitSearchSync(cwd, ctx, syncRun), true, "every search refreshes, not only the first of a prompt");
-		assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]]);
-	}
+	assert.equal(await awaitSearchSync(cwd, ctx, syncRun), false, "a search inside the freshness window is served by the prompt's last settled sync");
+	assert.deepEqual(calls, [["sync", "-q"]]);
 });
 
 test("session_start ensures direct mcp exposure once per process, and a child session never does", (t) => {
@@ -1198,7 +1502,7 @@ test("session_start ensures direct mcp exposure once per process, and a child se
 	// exposure attempt — with one spy, the parent counts prove the child consumed nothing.
 	const exposure = exposureIo();
 	armExposureEnsureForTest(exposure.io);
-	// "reload" is the readiness-skipping event: the hook exists for the exposure ensure,
+	// "reload" is the index-work-skipping event: the hook exists for the exposure ensure,
 	// and a "startup" event would run the real install and update checks in the background
 	// before readiness decides anything about this workspace.
 	process.env.GENTLE_PI_AGENTS_CHILD = "1";
@@ -1213,6 +1517,78 @@ test("session_start ensures direct mcp exposure once per process, and a child se
 	sessionStart({ reason: "reload" }, ctx);
 	assert.equal(exposure.reads.length, 4, "each agent-home mcp.json is read once per update attempt (initial read plus the pre-publish re-verify)");
 	assert.equal(exposure.writes.length, 2, "each agent-home mcp.json is written exactly once");
+});
+
+test("session_start adds the codegraph tools to every gentle-ai-* agent definition once per process, and a child session never does", (t) => {
+	withoutChildEnv(t);
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const pi = {
+		registerTool() {
+			/* the registered tool's shape is covered above */
+		},
+		on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+			handlers.set(event, handler);
+		},
+	} as unknown as ExtensionAPI;
+	codeGraphTools(pi);
+	const sessionStart = handlers.get("session_start") as (event: unknown, ctx: unknown) => void;
+	// A fresh git repo with no index and no marker: readiness plans nothing, so firing the
+	// handler never spawns a real CodeGraph command.
+	const ctx = { cwd: workspace(t) } as ExtensionContext;
+
+	// Two distinct fixture agent homes, so the two agents directories stay two update targets.
+	const piHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-pihome-")));
+	const shellHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-shellhome-")));
+	t.after(() => {
+		rmSync(piHome, { recursive: true, force: true });
+		rmSync(shellHome, { recursive: true, force: true });
+	});
+	const previousPiAgentHome = process.env.GENTLE_PI_AGENT_HOME;
+	const previousShellAgentHome = process.env.GENTLE_SHELL_HOME;
+	process.env.GENTLE_PI_AGENT_HOME = piHome;
+	process.env.GENTLE_SHELL_HOME = shellHome;
+	t.after(() => {
+		if (previousPiAgentHome === undefined) delete process.env.GENTLE_PI_AGENT_HOME;
+		else process.env.GENTLE_PI_AGENT_HOME = previousPiAgentHome;
+		if (previousShellAgentHome === undefined) delete process.env.GENTLE_SHELL_HOME;
+		else process.env.GENTLE_SHELL_HOME = previousShellAgentHome;
+	});
+
+	const lf = String.fromCharCode(10);
+	const definition = ["---", "name: reviewer", "tools:", "  - read", "  - find", "---", "Prompt."].join(lf) + lf;
+	const mcpConfig = JSON.stringify({ mcpServers: { codegraph: { command: "codegraph", args: ["serve", "--mcp"] } } });
+	// One armed io answers both config steps the session start runs, the way production shares
+	// one filesystem: an mcp.json read feeds the exposure update, a definition read the tools update.
+	const definitionReads: string[] = [];
+	const definitionWrites: string[] = [];
+	armExposureEnsureForTest({
+		read: (path) => {
+			if (path.endsWith(".md")) {
+				definitionReads.push(path);
+				return definition;
+			}
+			return mcpConfig;
+		},
+		write: (path) => {
+			if (path.endsWith(".md")) definitionWrites.push(path);
+		},
+		list: (dir) => (dir.endsWith("agents") ? ["gentle-ai-reviewer.md"] : undefined),
+	});
+	t.after(() => armExposureEnsureForTest(undefined));
+
+	// A child session never patches the agent definitions: the parent session owns the update.
+	process.env.GENTLE_PI_AGENTS_CHILD = "1";
+	sessionStart({ reason: "reload" }, ctx);
+	sessionStart({ reason: "reload" }, ctx);
+	delete process.env.GENTLE_PI_AGENTS_CHILD;
+	assert.deepEqual(definitionReads, [], "a child session never reads an agent definition");
+	assert.deepEqual(definitionWrites, [], "a child session never writes an agent definition");
+
+	// The parent session updates each home's definitions exactly once; its second start is a no-op.
+	sessionStart({ reason: "reload" }, ctx);
+	sessionStart({ reason: "reload" }, ctx);
+	assert.deepEqual(definitionWrites, [join(piHome, "agents", "gentle-ai-reviewer.md"), join(shellHome, "agents", "gentle-ai-reviewer.md")], "each home's definition is written exactly once");
+	assert.equal(definitionReads.length, 4, "each definition is read once per update attempt (initial read plus the pre-publish re-verify)");
 });
 
 test("a refresh already in flight is awaited, never duplicated", async (t) => {
@@ -1238,9 +1614,9 @@ test("a refresh already in flight is awaited, never duplicated", async (t) => {
 	assert.equal(runs, 1, "one refresh covers both callers");
 });
 
-test("win32: searches inside the sync freshness window pay one sync; an expired window syncs again", async (t) => {
+testOnEveryPlatform("searches inside the sync freshness window pay one sync; an expired window syncs again", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const calls: string[][] = [];
@@ -1275,9 +1651,9 @@ test("win32: searches inside the sync freshness window pay one sync; an expired 
 	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]]);
 });
 
-test("win32: a new user prompt ends the freshness window, so the first search of the next prompt syncs again", async (t) => {
+testOnEveryPlatform("a new user prompt ends the freshness window, so the first search of the next prompt syncs again", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const calls: string[][] = [];
@@ -1303,9 +1679,9 @@ test("win32: a new user prompt ends the freshness window, so the first search of
 	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]], "one sync per prompt boundary, not one per search");
 });
 
-test("win32: an index replaced inside the freshness window is refreshed again, not served by the old generation", async (t) => {
+testOnEveryPlatform("an index replaced inside the freshness window is refreshed again, not served by the old generation", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const calls: string[][] = [];
@@ -1332,9 +1708,9 @@ test("win32: an index replaced inside the freshness window is refreshed again, n
 	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]], "the replaced generation's settled sync buys no window");
 });
 
-test("win32: a sync settling after its index was replaced buys no freshness window", async (t) => {
+testOnEveryPlatform("a sync settling after its index was replaced buys no freshness window", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const noDaemon = { registryDir: join(cwd, "no-registry") };
@@ -1366,9 +1742,9 @@ test("win32: a sync settling after its index was replaced buys no freshness wind
 	assert.equal(runs, 1, "exactly one more sync ran");
 });
 
-test("win32: a failed sync never marks the window fresh; the next search refreshes again", async (t) => {
+testOnEveryPlatform("a failed sync never marks the window fresh; the next search refreshes again", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const noDaemon = { registryDir: join(cwd, "no-registry") };
@@ -1396,9 +1772,9 @@ test("win32: a failed sync never marks the window fresh; the next search refresh
 	assert.deepEqual(runs, ["fail", "fail", "throw", "ok"], "exactly one sync inside the fresh window");
 });
 
-test("win32: a caller that joins a failing in-flight refresh inherits its verdict, not freshness", async (t) => {
+testOnEveryPlatform("a caller that joins a failing in-flight refresh inherits its verdict, not freshness", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const noDaemon = { registryDir: join(cwd, "no-registry") };
@@ -1426,9 +1802,9 @@ test("win32: a caller that joins a failing in-flight refresh inherits its verdic
 	assert.equal(runs, 2, "the next search syncs again");
 });
 
-test("win32: a refresh that ran no sync of its own buys no freshness window", async (t) => {
+testOnEveryPlatform("a refresh that ran no sync of its own buys no freshness window", async (t, platform) => {
 	withoutChildEnv(t);
-	withPlatform(t, "win32");
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	// CodeGraph itself is writing this index right now (a live pid in its own writer lock):
@@ -2643,7 +3019,7 @@ test("win32: a genuine miss keeps the cascade: no shim, no scan anchor, unavaila
 	// The miss is asserted on an isolated PATH a developer's installed shim can never
 	// enter, so the assertion means the same thing on every host.
 	assert.equal(
-		resolveCodegraphShimState({ platform: () => "win32", pathEnv: () => binDir, exists: (path) => existsSync(path), read: (path) => readFileSync(path, "utf8") }).status,
+		resolveCodegraphShimState({ platform: () => "win32", pathEnv: () => binDir, arch: () => process.arch, realpath: (path) => realpathSync.native(path), exists: (path) => existsSync(path), read: (path) => readFileSync(path, "utf8") }).status,
 		"miss",
 		"no shim on the isolated PATH resolves to a miss",
 	);
@@ -2699,6 +3075,122 @@ test("POSIX: a bare-codegraph ENOENT stays unavailable — no resolver consultat
 
 	assert.match(result.content[0].text, /CodeGraph is unavailable/);
 	assert.equal((result.details as { status?: string }).status, "unavailable");
+});
+
+/** The leading flags the macOS bundle's own bin/codegraph passes to its node (S4). */
+const MAC_NODE_ARGS = ["--liftoff-only", "--disable-warning=ExperimentalWarning", "--max-semi-space-size=16"];
+
+/** Sets CODEGRAPH_HOST_PPID for the test's lifetime and restores the host's value after. */
+function withHostPpid(t: test.TestContext, value: string | undefined): void {
+	const previous = process.env.CODEGRAPH_HOST_PPID;
+	if (value === undefined) delete process.env.CODEGRAPH_HOST_PPID;
+	else process.env.CODEGRAPH_HOST_PPID = value;
+	t.after(() => {
+		if (previous === undefined) delete process.env.CODEGRAPH_HOST_PPID;
+		else process.env.CODEGRAPH_HOST_PPID = previous;
+	});
+}
+
+/** The first key whose value in `env` differs from the spawning process's environment plus
+ * `hostPid` under CODEGRAPH_HOST_PPID — undefined when there is none. Compared key by key so a
+ * mismatch names the key and never prints the environment's values. */
+function envMismatch(env: NodeJS.ProcessEnv | undefined, hostPid: string): string | undefined {
+	if (env === undefined) return "(no environment was handed to the spawn)";
+	const expected: NodeJS.ProcessEnv = { ...process.env, CODEGRAPH_HOST_PPID: hostPid };
+	for (const key of new Set([...Object.keys(expected), ...Object.keys(env)])) {
+		if (env[key] !== expected[key]) return key;
+	}
+	return undefined;
+}
+
+/** One spawn the CLI fallback's exec performed, as the armed seam saw it. */
+interface RecordedExec {
+	file: string;
+	args: string[];
+	options: { env?: NodeJS.ProcessEnv };
+}
+
+/** Arms the exec seam to record every spawn and answer each with `answer`, launching nothing. */
+function recordingExec(t: test.TestContext, answer: string): RecordedExec[] {
+	const spawns: RecordedExec[] = [];
+	const restore = armCodegraphExecForTest((async (file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+		spawns.push({ file, args: [...args], options });
+		return { stdout: answer, stderr: "" };
+	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
+	t.after(restore);
+	return spawns;
+}
+
+test("darwin: the CLI fallback starts the resolver's entry directly — the bundled node, the launcher's leading flags, the entry script, then the arguments", async (t) => {
+	withoutChildEnv(t);
+	withHostPpid(t, undefined);
+	const cwd = workspace(t);
+	withPlatform(t, "darwin");
+	const entry = { node: process.execPath, nodeArgs: MAC_NODE_ARGS, script: join(cwd, "npm-shim-entry.js") };
+	const restoreResolver = armCodegraphEntryResolverForTest(() => ({ status: "entry", entry }));
+	t.after(restoreResolver);
+	const spawns = recordingExec(t, "direct answer");
+
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
+		"test",
+		symbolQuery,
+		undefined,
+		undefined,
+		{ cwd } as ExtensionContext,
+	);
+
+	assert.equal(spawns.length, 1, "the launcher is never spawned once the entry resolves");
+	assert.equal(spawns[0].file, entry.node, "the bundled node replaces the shim node, sh launcher, bundled node chain");
+	assert.deepEqual(spawns[0].args, [...MAC_NODE_ARGS, entry.script, ...queryArguments(cwd)], "the leading flags, then the entry script, then the CLI arguments");
+	assert.equal(envMismatch(spawns[0].options.env, String(process.pid)), undefined, "the spawning process's environment plus the host pid the shim would have set");
+	assert.equal(result.content[0].text, "direct answer");
+});
+
+test("darwin: a direct start keeps an inherited CODEGRAPH_HOST_PPID, and an entry without leading flags starts the script first", async (t) => {
+	withoutChildEnv(t);
+	withHostPpid(t, "4242");
+	const cwd = workspace(t);
+	withPlatform(t, "darwin");
+	const entry = { node: process.execPath, script: join(cwd, "npm-shim-entry.js") };
+	const restoreResolver = armCodegraphEntryResolverForTest(() => ({ status: "entry", entry }));
+	t.after(restoreResolver);
+	const spawns = recordingExec(t, "direct answer");
+
+	await createCodeGraphTool(undefined, cliFallbackSearch).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+
+	assert.equal(spawns.length, 1);
+	assert.ok(spawns[0].options.env === process.env, "an inherited value rides today's environment object unchanged");
+	assert.equal(spawns[0].options.env?.CODEGRAPH_HOST_PPID, "4242");
+	assert.deepEqual(spawns[0].args, [entry.script, ...queryArguments(cwd)], "no leading flags, so the script leads the argument vector");
+});
+
+test("darwin: a resolver miss keeps the bare launcher spawn exactly", async (t) => {
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	withPlatform(t, "darwin");
+	const restoreResolver = armCodegraphEntryResolverForTest(() => ({ status: "miss" }));
+	t.after(restoreResolver);
+	const spawns = recordingExec(t, "launcher answer");
+
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+
+	assert.equal(spawns.length, 1);
+	assert.equal(spawns[0].file, "codegraph", "the launcher itself, as before");
+	assert.deepEqual(spawns[0].args, queryArguments(cwd));
+	assert.equal("env" in spawns[0].options, false, "the launcher path keeps today's environment: the spawn inherits one, it is handed none");
+	assert.equal(result.content[0].text, "launcher answer");
+});
+
+test("darwin: an entry that cannot be spawned fails as unavailable with the standard text, never a crash", async (t) => {
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	withPlatform(t, "darwin");
+	const restoreResolver = armCodegraphEntryResolverForTest(() => ({ status: "entry", entry: { node: join(cwd, "no-such-node"), script: join(cwd, "npm-shim-entry.js") } }));
+	t.after(restoreResolver);
+
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute("test", symbolQuery, undefined, undefined, { cwd } as ExtensionContext);
+
+	assert.match(result.content[0].text, /CodeGraph is unavailable because the codegraph binary was not found/);
 });
 
 test("win32: a genuine non-ENOENT failure from the resolver entry surfaces as failed, never unavailable", async (t) => {
@@ -2983,7 +3475,7 @@ test("a daemon that never answers tries twice, warms once, then answers through 
 
 	const second = await tool.execute("test", { operation: "explore", query: "symbol" }, undefined, undefined, ctx);
 
-	assert.equal((second.details as { syncTriggered?: boolean }).syncTriggered, true, "every search refreshes; only the daemon bypass persists per turn");
+	assert.equal((second.details as { syncTriggered?: boolean }).syncTriggered, undefined, "a later search inside the freshness window runs no sync of its own; only the daemon bypass persists per turn");
 	assert.equal(daemonCalls, 2, "an unavailable daemon is skipped for the rest of the turn, not re-paid per query");
 	assert.equal(warmCalls, 1);
 	assert.equal(runnerCalls, 2);
@@ -3342,7 +3834,7 @@ test("win32: a fast warm failure still skips the second daemon attempt and answe
 	assert.equal(runnerCalls, 1, "the CLI answers as the last resort");
 });
 
-test("POSIX: every search still refreshes, and the daemon chain keeps its attempt, warm, attempt order", async (t) => {
+test("POSIX: a later search inside the freshness window reuses the prompt's first sync, and the daemon chain keeps its attempt, warm, attempt order", async (t) => {
 	withoutChildEnv(t);
 	withPlatform(t, "linux");
 	const cwd = workspace(t);
@@ -3356,8 +3848,8 @@ test("POSIX: every search still refreshes, and the daemon chain keeps its attemp
 	const noDaemon = { registryDir: join(cwd, "no-registry") };
 
 	assert.equal(await awaitSearchSync(cwd, ctx, syncRun, noDaemon), true);
-	assert.equal(await awaitSearchSync(cwd, ctx, syncRun, noDaemon), true);
-	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]], "no freshness window off win32: every search refreshes");
+	assert.equal(await awaitSearchSync(cwd, ctx, syncRun, noDaemon), false, "a search inside the freshness window runs no sync of its own");
+	assert.deepEqual(calls, [["sync", "-q"]], "one sync covers the searches inside the window");
 
 	let daemonCalls = 0;
 	let warmCalls = 0;
@@ -3378,13 +3870,15 @@ test("POSIX: every search still refreshes, and the daemon chain keeps its attemp
 		syncRun: syncNothing,
 	});
 
+	// The next search opens a new prompt, whose first search syncs again before the daemon chain runs.
+	clearSearchWindow();
 	const result = await tool.execute("test", { operation: "query", query: "symbol" }, undefined, undefined, ctx);
 
 	assert.match(result.content[0].text, /cli/);
 	assert.equal(daemonCalls, 2, "the warm-up is still awaited between the two attempts");
 	assert.equal(warmCalls, 1);
 	assert.equal(runnerCalls, 1);
-	assert.equal((result.details as { syncTriggered?: boolean }).syncTriggered, true, "the pre-query sync still runs for every search");
+	assert.equal((result.details as { syncTriggered?: boolean }).syncTriggered, true, "the first search of a prompt still runs the pre-query sync");
 });
 
 test("POSIX: a warm slower than the attempt budget keeps running while the query answers via the CLI", async (t) => {
@@ -3442,7 +3936,7 @@ test("a query retry that warms a daemon announces the same ready line as the laz
 	t.after(() => rmSync(nonProject, { recursive: true, force: true }));
 	armExposureEnsureForTest({ read: () => "{}", write: () => { /* isolated by the fake io */ } });
 	t.after(() => armExposureEnsureForTest(undefined));
-	// "reload" is the readiness-skipping event: the hook exists to capture the ready-notice
+	// "reload" is the index-work-skipping event: the hook exists to capture the ready-notice
 	// say handle, and a "startup" event would run the real install and update checks in
 	// the background even for a non-project workspace.
 	sessionStart({ reason: "reload" }, {
@@ -3525,7 +4019,7 @@ test("a retry warm-up's ready notice never rides a session that started after it
 	// Session A starts first and will start the warm-up; session B starts while it is pending.
 	const noticesA: Array<{ text: string; level: string }> = [];
 	const noticesB: Array<{ text: string; level: string }> = [];
-	// "reload" keeps readiness — and its real install and update checks — out of A's
+	// "reload" keeps the index work — and its real install and update checks — out of A's
 	// start; capturing the say handle happens before readiness either way.
 	sessionStart({ reason: "reload" }, {
 		cwd: nonProject("a"),
@@ -3601,7 +4095,7 @@ test("a retry warm-up's ready notice never rides a session that started after it
 		// the daemon saw the warm-up's initialize request — a timer could fire before the warm-up
 		// reached the daemon and leave the assertions below vacuous.
 		await withinDeadline(initializeArrived);
-		// "reload" keeps readiness out of B's start too; the say-handle replacement this
+		// "reload" keeps the index work out of B's start too; the say-handle replacement this
 		// test drives happens before readiness either way.
 		sessionStart({ reason: "reload" }, {
 			cwd: nonProject("b"),
@@ -3683,8 +4177,8 @@ test("a query or an explore in a workspace without an index brings the index up 
 		{ args: ["sync", "-q"], cwd },
 	], "the readiness pass initializes first; the search's own refresh runs only once the index exists");
 	assert.ok(existsSync(join(cwd, ".codegraph", "codegraph.db")), "the index exists once the search answered");
-	assert.equal(checks.installs(), 1, "the pass consulted the install check exactly once");
-	assert.equal(checks.updates(), 1, "the pass consulted the update check exactly once");
+	assert.equal(checks.installs(), 0, "a search runs no install check, not even for the cold init it triggers: the check belongs to session start (S3)");
+	assert.equal(checks.updates(), 0, "a search runs no update check, not even for the cold init it triggers: no npm view ever runs at search time (S3, S6)");
 	assert.equal(existsSync(lockPathFor(cwd, "init")), false, "the init lease the pass took is released once it ended");
 	assert.deepEqual(queried.details, {
 		operation: "query",
@@ -3707,6 +4201,7 @@ test("a query or an explore in a workspace without an index brings the index up 
 		{ args: ["sync", "-q"], cwd: explored },
 	]);
 	assert.ok(existsSync(join(explored, ".codegraph", "codegraph.db")));
+	assert.equal(checks.installs() + checks.updates(), 0, "the explore's own on-demand bring-up consulted neither check either");
 	assert.deepEqual(result.details, {
 		operation: "explore",
 		cwd: explored,
@@ -3840,8 +4335,9 @@ test("a search in a workspace whose index state is unknown brings no index up: n
 	assert.equal((result.details as { syncTriggered?: boolean }).syncTriggered, undefined);
 });
 
-test("every search awaits its refresh before the query runs", async (t) => {
+testOnEveryPlatform("the first search of a prompt awaits its refresh before the query runs, and a later one inside the freshness window goes straight to the query", async (t, platform) => {
 	withoutChildEnv(t);
+	withPlatform(t, platform);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	const events: string[] = [];
@@ -3879,30 +4375,15 @@ test("every search awaits its refresh before the query runs", async (t) => {
 		assert.deepEqual(events, ["sync-start", "sync-end", "query"], "the query runs only after the refresh settled");
 
 		const second = tool.execute("test", { operation: "explore", query: "symbol" }, undefined, undefined, ctx);
-		if (process.platform !== "win32") {
-			// The POSIX second refresh must have STARTED before its gate is released: a fixed
-			// sleep races the scheduler, and releasing a gate that does not exist yet would leave
-			// the refresh holding a gate nothing ever opens — the await below then never settles.
-			for (let spin = 0; spin < 200 && gates.length < 2; spin += 1) await settled();
-			gates[1]?.();
-		}
 		await Promise.race([
 			second,
 			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the second search never settled")), 3_000)),
 		]);
-		if (process.platform === "win32") {
-			assert.deepEqual(
-				events,
-				["sync-start", "sync-end", "query", "query"],
-				"win32 serves the second search from the first's settled sync inside the freshness window (S11)",
-			);
-		} else {
-			assert.deepEqual(
-				events,
-				["sync-start", "sync-end", "query", "sync-start", "sync-end", "query"],
-				"every search refreshes again, with no per-prompt gate",
-			);
-		}
+		assert.deepEqual(
+			events,
+			["sync-start", "sync-end", "query", "query"],
+			"a later search inside the freshness window is served from the first's settled sync",
+		);
 	} finally {
 		// Every exit path releases every gate the fixtures created: a failed assertion must
 		// not park a refresh on a gate nothing ever opens.
@@ -3989,7 +4470,7 @@ test("a subagent child's search in a workspace without an index is refused: inde
 	delete process.env.GENTLE_PI_AGENTS_CHILD;
 	const allowed = await tool.execute("test", symbolQuery, undefined, undefined, ctx);
 	assert.deepEqual(allowed.content, [{ type: "text", text: "daemon answer" }]);
-	assert.equal(checks.installs(), 1, "the same search as a parent session runs the readiness pass");
+	assert.equal(checks.installs(), 0, "the parent session's on-demand pass consults no install check: both checks belong to session start (S3)");
 	assert.deepEqual(runs, [["init", "-y"]], "the parent session's pass runs the init the child was refused");
 });
 
@@ -4136,6 +4617,21 @@ test("warmNotice: every warm outcome carries its one notice - the ready line on 
 test("indexStartNotice: init announces initialization in the approved wording; sync keeps its line", () => {
 	assert.deepEqual(indexStartNotice("init"), { text: "initializing current repo for CodeGraph...", level: "info" });
 	assert.deepEqual(indexStartNotice("sync"), { text: "syncing the CodeGraph index...", level: "info" });
+});
+
+test("reindexDeferredNotice: every deferred rebuild says why and that the rebuild waits for a later pass", () => {
+	assert.deepEqual(reindexDeferredNotice("daemon-registry-unreadable", "/repo"), {
+		text: "CodeGraph index rebuild deferred in /repo — the daemon registry is unreadable; the rebuild waits for a later pass",
+		level: "info",
+	});
+	assert.deepEqual(reindexDeferredNotice("daemon-stop-unconfirmed", "/repo"), {
+		text: "CodeGraph index rebuild deferred in /repo — a running daemon could not be confirmed stopped; the rebuild waits for a later pass",
+		level: "info",
+	});
+	assert.deepEqual(reindexDeferredNotice("index-removal-failed", "/repo"), {
+		text: "CodeGraph index rebuild deferred in /repo — the old index folder could not be removed; the rebuild waits for a later pass",
+		level: "info",
+	});
 });
 
 test("indexedNotice: a main-busy stand-down reports deferred initialization, never a created index", () => {

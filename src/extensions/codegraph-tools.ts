@@ -4,11 +4,12 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveCodegraphShimState, type CodegraphShimResolution } from "../lib/codegraph-cli-resolve.ts";
+import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphShimState, type CodegraphShimResolution } from "../lib/codegraph-cli-resolve.ts";
 import { exploreViaDaemon, MAX_REPLY_CHARS, type DaemonCallResult } from "../lib/codegraph-daemon.ts";
 import { seedWorktreeIndex } from "../lib/codegraph-seed.ts";
-import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, planIndexAction, prepareReadiness, runCodegraph, runCodegraphSeedSync, syncBeforeSearch, warmUpDaemon, warmUpDaemonDetailed, WARMUP_TIMEOUT_MS, type IndexAction, type IndexState, type ReadinessInput, type ReadinessResult, type SearchSyncInput, type SessionStartReason, type WarmUpOutcome } from "../lib/codegraph-readiness.ts";
-import { ensureDirectExposureInAgentHomes, type EnsureExposureIo } from "../lib/codegraph-mcp-exposure.ts";
+import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, planIndexAction, prepareReadiness, runCodegraph, runCodegraphSeedSync, syncBeforeSearch, warmUpDaemon, warmUpDaemonDetailed, waitForKilledGroup, WARMUP_TIMEOUT_MS, GROUP_GONE_CAP_MS, KILL_ESCALATE_MS, type IndexAction, type IndexState, type ReadinessInput, type ReadinessResult, type SearchSyncInput, type SessionStartReason, type WarmUpOutcome, type ReindexDeferralReason } from "../lib/codegraph-readiness.ts";
+import { ensureAgentToolsInAgentHomes, type AgentToolsIo } from "../lib/codegraph-agent-tools.ts";
+import { ensureDirectExposureInAgentHomes } from "../lib/codegraph-mcp-exposure.ts";
 import type { CodegraphUpdateCheck, InstallOutcome } from "../lib/codegraph-update.ts";
 
 const CODEGRAPH_OPERATION = {
@@ -144,6 +145,21 @@ function raceWithAbort<T>(signal: AbortSignal | undefined, promise: Promise<T>):
 		signal.addEventListener("abort", onAbort, { once: true });
 	});
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort)) as Promise<T | undefined>;
+}
+
+/** How the CLI fallback's timeout waits for the runner it just aborted: it resolves when the
+ * runner settles, or when the teardown's own budget passes — the SIGTERM grace plus the liveness
+ * wait's cap — whichever comes first, so a runner that never observes the abort cannot outlast it. */
+async function settleAfterAbort(run: Promise<unknown>): Promise<void> {
+	let cap: ReturnType<typeof setTimeout> | undefined;
+	const bounded = new Promise<void>((resolve) => {
+		cap = setTimeout(resolve, KILL_ESCALATE_MS + GROUP_GONE_CAP_MS);
+	});
+	try {
+		await Promise.race([run.then(() => undefined, () => undefined), bounded]);
+	} finally {
+		clearTimeout(cap);
+	}
 }
 
 /**
@@ -477,7 +493,7 @@ function rebuildsExistingIndex(verb: "index" | "init", rest: string, cwds: Reado
 }
 
 /** A full re-index from bash is blocked when an index already exists; this is the reason it gets. */
-const CODEGRAPH_INDEX_BLOCK_REASON = "CodeGraph: an index already exists for this workspace. Re-indexing kills the shared daemon and rebuilds it; the runtime refreshes with sync (before every search). If you really need a full rebuild, set GENTLE_CODEGRAPH_ALLOW_INDEX=1 in the launch environment or as a leading assignment in the command.";
+const CODEGRAPH_INDEX_BLOCK_REASON = "CodeGraph: an index already exists for this workspace. Re-indexing kills the shared daemon and rebuilds it; the runtime refreshes with sync (the first search of each prompt syncs; later searches reuse a short freshness window). If you really need a full rebuild, set GENTLE_CODEGRAPH_ALLOW_INDEX=1 in the launch environment or as a leading assignment in the command.";
 
 /**
  * The command past its leading whitespace and `FOO=1 BAR=2` assignments — shell syntax, not the
@@ -1205,13 +1221,14 @@ export function findCodeGraphNodeScriptOnPath(): string | undefined {
 	return codeGraphNodeScriptsOnPath().next().value;
 }
 
-/** The cmd-shim resolution the win32 ENOENT fallback consults: T1's process-lifetime resolver
- * by default, so the PATH scan happens once per process and every later failure is a cache hit.
- * A test seam because the real resolution needs a Windows filesystem: the suite arms a fake
- * entry to observe the fallback's consultation off Windows; production never arms it. */
+/** The launcher resolution the win32 ENOENT fallback and the darwin CLI fallback consult:
+ * T1's process-lifetime resolver by default, so the PATH scan happens once per process and
+ * every later failure is a cache hit. A test seam because the real resolution needs a Windows
+ * or macOS installation: the suite arms a fake entry to observe the fallback's consultation
+ * off those platforms; production never arms it. */
 let codegraphEntryResolver: () => CodegraphShimResolution = resolveCodegraphShimState;
 
-/** Test seam for the win32 ENOENT fallback: arms the resolver its failures consult and returns
+/** Test seam for the win32 and darwin fallbacks: arms the resolver they consult and returns
  * the restore. Exercised only by the test suite; not part of the tool's runtime surface. */
 export function armCodegraphEntryResolverForTest(resolver: () => CodegraphShimResolution): () => void {
 	const previous = codegraphEntryResolver;
@@ -1276,10 +1293,10 @@ function execFileObserving(
 			};
 			// An abort can invoke this callback through the error handler while the child is still
 			// tearing down (Node 24): a caller holding a lease on the run must not treat the early
-			// rejection as the writer being gone, so a failure with a spawned child settles only at
-			// that child's confirmed close. A spawn that never created a child — an abort that
-			// predated it, a missing binary — settles at once.
-			if (error !== null && child?.pid !== undefined) onceClosed(settle);
+			// rejection as the writer being gone, so a failure with a spawned child settles only once
+			// that child is proved gone — at its close, or SIGKILLed and then dead (F7). A spawn that
+			// never created a child — an abort that predated it, a missing binary — settles at once.
+			if (error !== null && child?.pid !== undefined) settleWhenChildGone(child.pid, onceClosed, settle);
 			else settle();
 		});
 		if (child !== undefined) {
@@ -1298,6 +1315,35 @@ function execFileObserving(
 	});
 }
 
+/** The teardown of a failed run that spawned a child: the abort's SIGTERM gets the grace to be
+ * obeyed, and a child still open past it is ended by the unignorable SIGKILL — its pid first (a
+ * child that leads no group is reached by nothing else), then on POSIX the group the pid names,
+ * which takes a leader's engine and watchdog along where the child leads one and is simply
+ * refused where it does not. The run then settles only once the shared liveness verdict says gone
+ * (both probes ESRCH), bounded by the gone cap. A child that closes — inside the grace, or as the
+ * SIGKILL lands — was reaped with its close and settles there. */
+function settleWhenChildGone(pid: number, onceClosed: (settle: () => void) => void, settle: () => void): void {
+	const grace = setTimeout(() => {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+		if (process.platform !== "win32") {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				/* the group may already be gone */
+			}
+		}
+		waitForKilledGroup(pid, GROUP_GONE_CAP_MS, () => false, settle);
+	}, KILL_ESCALATE_MS);
+	onceClosed(() => {
+		clearTimeout(grace);
+		settle();
+	});
+}
+
 const runCodeGraphCommand: CodeGraphRunner = async (args, options) => {
 	const runOptions = {
 		cwd: options.cwd,
@@ -1308,7 +1354,7 @@ const runCodeGraphCommand: CodeGraphRunner = async (args, options) => {
 	// The armed test seam replaces the spawn entirely (and never reports a pid — a fake spawns
 	// nothing); the real path runs through the observing wrapper so a lock holding the run can
 	// adopt the spawned writer.
-	const exec = (command: string, commandArgs: readonly string[], execOptions: typeof runOptions) =>
+	const exec = (command: string, commandArgs: readonly string[], execOptions: typeof runOptions & { env?: NodeJS.ProcessEnv }) =>
 		codegraphExec !== undefined
 			? codegraphExec(command, commandArgs, execOptions)
 			: execFileObserving(command, commandArgs, execOptions, options.onSpawn);
@@ -1376,6 +1422,18 @@ const runCodeGraphCommand: CodeGraphRunner = async (args, options) => {
 			return { stdout: result.stdout, stderr: result.stderr };
 		} catch (error) {
 			throw isEnoent(error) ? unavailableError : error;
+		}
+	}
+	if (process.platform === "darwin") {
+		// The npm launcher chain on macOS — the shim's node, the bundle's sh launcher, the bundled
+		// node — is skipped when the shim and its platform bundle resolve (S4): the bundled node
+		// starts the entry script directly with the launcher's own leading flags, in an environment
+		// carrying the host pid the shim would have set. A miss keeps the bare launcher spawn below
+		// exactly as before; a failure of the entry surfaces as-is.
+		const resolution = codegraphEntryResolver();
+		if (resolution.status === "entry") {
+			const result = await exec(resolution.entry.node, codegraphEntryArgs(resolution.entry, args), { ...runOptions, env: codegraphDirectStartEnv(process.env) });
+			return { stdout: result.stdout, stderr: result.stderr };
 		}
 	}
 	const result = await exec("codegraph", [...args], runOptions);
@@ -1455,9 +1513,9 @@ export function armStartupDaemonSkipForTest(workspace: string): () => void {
 let warmNoticeSay: ((text: string, level: "info" | "warning") => void) | undefined;
 
 /**
- * How long a settled pre-query sync keeps a win32 root fresh: consecutive searches inside this
- * window run no `sync -q` of their own — each one is a full CLI startup on Windows (×5 on a
- * network share). POSIX refreshes before every search exactly as before (S11).
+ * How long a settled pre-query sync keeps a root fresh on every platform: consecutive searches
+ * inside this window run no `sync -q` of their own — each one is a full CLI startup (×5 on a
+ * Windows network share) (S11).
  */
 export const SYNC_FRESH_WINDOW_MS = 60_000;
 
@@ -1467,7 +1525,6 @@ export const SYNC_FRESH_WINDOW_MS = 60_000;
  * the `.codegraph` directory's filesystem identity: a sync writes inside that directory, but a
  * rebuild replaces it wholesale, and freshness paid against one generation must never serve a
  * different one. Reset at every prompt boundary by clearSearchWindow, so the first search of each user prompt syncs.
- * Win32 only (S4/S11).
  */
 const syncFreshAt = new Map<string, { at: number; generation: string }>();
 
@@ -1484,14 +1541,14 @@ function indexGeneration(cwd: string): string | undefined {
 }
 
 /**
- * One tracked refresh per cwd on win32: only the call that created the underlying job observes
+ * One tracked refresh per cwd: only the call that created the underlying job observes
  * its failure callbacks (a caller that joined an in-flight job sees none of them), so the
  * creator records the shared verdict — a joiner awaiting the same promise can never misread
  * "no failure reached me" as a successful sync.
  */
 const searchSyncOutcome = new Map<string, Promise<void>>();
 
-/** A new user prompt starts a new search window: git, the local exclusion, the daemon, and the win32 sync freshness are re-asked once. The index refreshes before every search on POSIX; on win32 a settled sync keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
+/** A new user prompt starts a new search window: git, the local exclusion, the daemon, and the sync freshness are re-asked once. On every platform a settled sync keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
 export function clearSearchWindow(): void {
 	workspaceVerified.clear();
 	excludeApplied.clear();
@@ -1563,6 +1620,18 @@ function sayWarmNotice(
 }
 
 /**
+ * The notice for a forced reindex the readiness pass had to defer: every environmental reason
+ * carries its one info line naming why the old index is staying in place, and every line says
+ * the rebuild waits for a later pass. Mapped in one place so an emitter never branches on the
+ * reason on its own.
+ */
+export function reindexDeferredNotice(reason: ReindexDeferralReason, cwd: string): { text: string; level: "info" } {
+	if (reason === "daemon-registry-unreadable") return { text: `CodeGraph index rebuild deferred in ${cwd} — the daemon registry is unreadable; the rebuild waits for a later pass`, level: "info" };
+	if (reason === "daemon-stop-unconfirmed") return { text: `CodeGraph index rebuild deferred in ${cwd} — a running daemon could not be confirmed stopped; the rebuild waits for a later pass`, level: "info" };
+	return { text: `CodeGraph index rebuild deferred in ${cwd} — the old index folder could not be removed; the rebuild waits for a later pass`, level: "info" };
+}
+
+/**
  * The notify for the index action a session start is about to run: the init line announces
  * initialization before the first index is built, the sync line keeps its existing text.
  * Emitted through onStart before the index dispatch runs, so a session that will build or
@@ -1618,9 +1687,9 @@ export const START_NOTICE_DELAY_MS = 250;
 
 /**
  * Awaits the index refresh for `cwd` and returns whether one covered this search: a subagent
- * child or an unindexed workspace never refreshes, and every other search waits for its refresh
- * to settle — a call that arrives while one is in flight awaits that same job — so the query
- * reads fresh data.
+ * child, an unindexed workspace or a root still fresh inside the window never refreshes, and
+ * every other search waits for its refresh to settle — a call that arrives while one is in
+ * flight awaits that same job — so the query reads fresh data.
  */
 export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: SearchSyncInput["run"] = runCodegraph, opts?: { indexed?: boolean; registryDir?: string; sleep?: (ms: number) => Promise<void> }): Promise<boolean> {
 	if (process.env[CHILD_ENV] === "1") return false;
@@ -1628,25 +1697,21 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 	// sync CLI call (plus failure notices) every query — the on-demand bring-up before this
 	// call owns the first index.
 	if (!(opts?.indexed ?? indexExists(cwd))) return false;
-	// Windows pays a full CLI startup per pre-query sync (S4): a root whose last sync settled
-	// successfully inside the freshness window is already served by it — straight to the query.
-	// POSIX keeps its refresh-before-every-search flow exactly as it is (S11).
-	const windowed = process.platform === "win32";
+	// Every pre-query sync is a full CLI startup (S4): a root whose last sync settled successfully
+	// inside the freshness window is already served by it — straight to the query, on every platform.
 	const freshAt = syncFreshAt.get(cwd);
-	if (windowed && freshAt !== undefined && Date.now() - freshAt.at < SYNC_FRESH_WINDOW_MS && freshAt.generation === indexGeneration(cwd)) return false;
-	if (windowed) {
-		const running = searchSyncOutcome.get(cwd);
-		// A joined in-flight refresh covers this search like one's own — and its creating call
-		// records the shared verdict, so a joiner never mistakes it for a fresh successful sync.
-		if (running) {
-			await running;
-			return true;
-		}
+	if (freshAt !== undefined && Date.now() - freshAt.at < SYNC_FRESH_WINDOW_MS && freshAt.generation === indexGeneration(cwd)) return false;
+	const running = searchSyncOutcome.get(cwd);
+	// A joined in-flight refresh covers this search like one's own — and its creating call
+	// records the shared verdict, so a joiner never mistakes it for a fresh successful sync.
+	if (running) {
+		await running;
+		return true;
 	}
 	let failed = false;
 	// The generation this refresh runs against, captured before it starts: a completion whose
 	// index was replaced mid-run answered the old generation and must buy no freshness.
-	const observedGeneration = windowed ? indexGeneration(cwd) : undefined;
+	const observedGeneration = indexGeneration(cwd);
 	// Whether THIS session's refresh actually ran a sync: a lease held by another session
 	// ("held-live") or CodeGraph's own writing lock makes the refresh run nothing here and
 	// report no failure — an outcome this session never confirmed must not open the
@@ -1674,21 +1739,19 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 				ctx.ui.notify(`CodeGraph refresh failed in ${cwd}: ${reason}`, "warning");
 			},
 		});
-		if (windowed) {
-			// Only a refresh this session ran to a settled, unfailed sync buys freshness, and only
-			// while the index it synced is still the one on disk: a failure never does, an outcome
-			// that ran nothing here (the holder's verdict is unconfirmed) does not, and a replaced
-			// generation — swapped mid-run or after it — invalidates the window instead of opening
-			// one for an index this session never confirmed.
-			if (failed || !ran || observedGeneration === undefined || observedGeneration !== indexGeneration(cwd)) syncFreshAt.delete(cwd);
-			else syncFreshAt.set(cwd, { at: Date.now(), generation: observedGeneration });
-		}
+		// Only a refresh this session ran to a settled, unfailed sync buys freshness, and only
+		// while the index it synced is still the one on disk: a failure never does, an outcome
+		// that ran nothing here (the holder's verdict is unconfirmed) does not, and a replaced
+		// generation — swapped mid-run or after it — invalidates the window instead of opening
+		// one for an index this session never confirmed.
+		if (failed || !ran || observedGeneration === undefined || observedGeneration !== indexGeneration(cwd)) syncFreshAt.delete(cwd);
+		else syncFreshAt.set(cwd, { at: Date.now(), generation: observedGeneration });
 	})();
-	if (windowed) searchSyncOutcome.set(cwd, job);
+	searchSyncOutcome.set(cwd, job);
 	try {
 		await job;
 	} finally {
-		if (windowed) searchSyncOutcome.delete(cwd);
+		searchSyncOutcome.delete(cwd);
 	}
 	return true;
 }
@@ -1705,15 +1768,16 @@ interface IndexBringUp {
  * Brings the index of a workspace that has none up before a search, through the runtime's own
  * seed-or-init path: prepareReadiness, the pass a session start runs — a linked worktree with a
  * main-checkout index is seeded, anything else is initialized under the init lease — with the
- * session start's own seed, workspace guard, and install and update checks. Unlike a session
- * start the call awaits the pass to its end.
+ * session start's own seed and workspace guard, but none of its install and update checks: those
+ * belong to session start (S3), so a search spawns no `which codegraph`, `codegraph --version`
+ * or `npm view`. Unlike a session start the call awaits the pass to its end.
  */
 async function bringIndexUp(cwd: string, registryDir: string | undefined, run: SearchSyncInput["run"]): Promise<IndexBringUp> {
 	let indexed: IndexBringUp["indexed"];
 	const result = await prepareReadiness({
 		cwd,
 		registryDir,
-		// A search carries no session-start reason; only "reload" skips a pass, so the on-demand
+		// A search carries no session-start reason; only "reload" skips the index work, so the on-demand
 		// pass rides the reason of a session that starts cold in this project.
 		reason: "startup",
 		env: process.env,
@@ -1723,8 +1787,10 @@ async function bringIndexUp(cwd: string, registryDir: string | undefined, run: S
 		// No daemon is warmed here: the search's own warm chain follows the pass, and it bounds
 		// its wait by the attempt budget where a session start's warm-up would spend its own.
 		warm: async () => false,
-		// The armed test seam replaces the install and update checks wholesale; unset keys keep
-		// the real ones.
+		// Both checks are off for this pass: they run at session start, once per process, never
+		// at search time — not even for a cold init (S3, S6). The armed test seam still rides
+		// along, so a test can prove the pass consulted neither check.
+		skipInstallAndUpdateChecks: true,
 		...(readinessChecks?.installCheck !== undefined ? { installCheck: readinessChecks.installCheck } : {}),
 		...(readinessChecks?.updateCheck !== undefined ? { updateCheck: readinessChecks.updateCheck } : {}),
 		onIndexed: (outcome) => {
@@ -1785,7 +1851,7 @@ export function createCodeGraphTool(
 		/** Lazily re-warms a daemon that died mid-session before each search; the default keeps the real behavior, tests inject a no-op so their fakes never spawn anything real. */
 		rewarm?: (cwd: string) => void;
 		/** Runs the index commands a search waits for — the on-demand init of a workspace without
-	 * an index and the refresh before every search; injected in tests. */
+	 * an index and the pre-query refresh; injected in tests. */
 		syncRun?: SearchSyncInput["run"];
 		/** Runs every git interrogation (workspace guard, exclude detection); injected in tests. */
 		gitRun?: GitRun;
@@ -1898,8 +1964,9 @@ export function createCodeGraphTool(
 			// next query is fast again. Never blocks this call. Routed through the injected adapter so
 			// tests supplying the other query seams never reach the real daemon spawn.
 			rewarm(cwd);
-			// Every search awaits its index refresh first — the freshest data, then the query —
-			// bounded by the sync timeout, skipped only for children and unindexed workspaces.
+			// A search awaits its index refresh first — the freshest data, then the query — bounded
+			// by the sync timeout: skipped for children and unindexed workspaces, and for a root whose
+			// last sync settled inside the freshness window.
 			// One indexExists per query serves the sync gate and the result paths below; a daemon
 			// that answers ok confirms the same fact.
 			const indexed = indexExists(cwd);
@@ -1980,12 +2047,21 @@ export function createCodeGraphTool(
 					signal?.addEventListener("abort", onCallerAbort, { once: true });
 					let cliTimer: ReturnType<typeof setTimeout> | undefined;
 					try {
+						// Once the timer fires, the search settles with whichever comes first: the runner's own
+						// rejection, or the timedOut error once the runner has ignored the abort for the whole
+						// cap. The real runner rejects a spawned child's run only once that child's fate is
+						// settled — the SIGTERM grace, the SIGKILL and the liveness wait included — so a child
+						// that ignores SIGTERM is dead before the search returns unless the teardown runs out
+						// its cap. The abort's rejection and the timedOut error surface as the same failure to
+						// the caller, and a caller's abort rides the same runner promise.
+						const run = runner(args, { cwd, signal: cliController.signal, maxBuffer: PROCESS_MAX_BUFFER });
 						return await Promise.race([
-							runner(args, { cwd, signal: cliController.signal, maxBuffer: PROCESS_MAX_BUFFER }),
+							run,
 							new Promise<never>((_, reject) => {
 								cliTimer = setTimeout(() => {
+									const timedOut = new Error(`CodeGraph CLI timed out after ${queryTimeoutMs} ms.`);
 									cliController.abort();
-									reject(new Error(`CodeGraph CLI timed out after ${queryTimeoutMs} ms.`));
+									void settleAfterAbort(run).then(() => reject(timedOut));
 								}, queryTimeoutMs);
 							}),
 						]);
@@ -2006,35 +2082,36 @@ export function registerCodeGraphTool(pi: ExtensionAPI): void {
 	pi.registerTool(createCodeGraphTool());
 }
 
-/** The one in-process mcp.json exposure ensure: later session starts are no-ops. */
+/** The one in-process config ensure (mcp.json exposure, then the agent definitions' tools): later session starts are no-ops. */
 let exposureEnsured = false;
 
 /**
- * The file io the exposure ensure runs with: undefined means the real agent-home files. A test
- * seam in the EnsureExposureIo shape, so the session-start wiring is observable without ever
- * touching a real home.
+ * The file io the config ensures run with: undefined means the real agent-home files. A test
+ * seam in the AgentToolsIo shape (the exposure io plus directory listings), so the session-start
+ * wiring is observable without ever touching a real home.
  */
-let exposureIo: EnsureExposureIo | undefined;
+let exposureIo: AgentToolsIo | undefined;
 
 /**
- * Test seam for the session-start exposure wiring: installs the io the next ensure runs with
+ * Test seam for the session-start config wiring: installs the io the next ensures run with
  * and re-arms the once-per-process flag, so one test process can exercise both a parent and a
  * child session. Production never calls this; the default keeps the real agent-home files.
  */
-export function armExposureEnsureForTest(io: EnsureExposureIo | undefined): void {
+export function armExposureEnsureForTest(io: AgentToolsIo | undefined): void {
 	exposureIo = io;
 	exposureEnsured = false;
 }
 
 /** Readiness checks the two prepareReadiness callers in this file pass to the pass — the
- * session-start wiring and a search's on-demand index bring-up: undefined means the real
- * install and update checks. A test seam so fixtures never run real package operations or
- * registry probes; production never arms it. */
+ * session-start wiring, which runs them, and a search's on-demand index bring-up, which turns
+ * them off and carries them only so a test can observe that: undefined means the real install
+ * and update checks. A test seam so fixtures never run real package operations or registry
+ * probes; production never arms it. */
 let readinessChecks: { installCheck?: () => Promise<InstallOutcome>; updateCheck?: () => Promise<CodegraphUpdateCheck> } | undefined;
 
 /** Test seam for the readiness checks: arms the install and update checks the next readiness
- * pass — a session start's or a search's on-demand one — runs with, and returns the restore.
- * Exercised only by the test suite. */
+ * pass carries — a session start's runs them, a search's on-demand one turns them off — and
+ * returns the restore. Exercised only by the test suite. */
 export function armReadinessChecksForTest(checks: typeof readinessChecks): () => void {
 	const previous = readinessChecks;
 	readinessChecks = checks;
@@ -2049,8 +2126,9 @@ function ensureExposureOnce(): void {
 	exposureEnsured = true;
 	try {
 		ensureDirectExposureInAgentHomes(homedir(), exposureIo);
+		ensureAgentToolsInAgentHomes(homedir(), exposureIo);
 	} catch {
-		/* never surface: the exposure patch is best effort */
+		/* never surface: the config patches are best effort */
 	}
 }
 
@@ -2062,13 +2140,12 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 	// the resolved @earendil-works/pi-coding-agent package: before_agent_start is emitted once
 	// per run start (a submitted prompt, RPC prompt, or sendUserMessage — plus an idle custom
 	// message with triggerTurn), while retries, queued continuations, and compaction inside
-	// that run continue through agent.continue() without re-emitting it. Every search awaits its own
-	// refresh; on win32 the prompt boundary also ends the freshness window, so the first search of
-	// each prompt refreshes.
+	// that run continue through agent.continue() without re-emitting it. The prompt boundary also
+	// ends the freshness window, so the first search of each prompt refreshes.
 	pi.on?.("before_agent_start", () => clearSearchWindow());
 	// `codegraph index`/`codegraph init` from bash rebuilds the index from scratch and kills the
 	// daemon every session shares (a full rebuild once took the daemon down), while the runtime
-	// already refreshes the index with sync before every search. When an index
+	// already refreshes the index with sync before the first search of each prompt. When an index
 	// already exists the rebuild is blocked — "if an index exists, do not re-index — only sync" —
 	// and GENTLE_CODEGRAPH_ALLOW_INDEX=1 is the explicit override. The guard is total: any
 	// internal error allows the call, so a broken guard can never break bash.
@@ -2170,6 +2247,10 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 				if (notice) say(notice.text, notice.level);
 			},
 			onWarmStart: () => say("warming up CodeGraph...", "info"),
+			onReindexDeferred: (reason) => {
+				const notice = reindexDeferredNotice(reason, ctx.cwd);
+				say(notice.text, notice.level);
+			},
 		})
 			.then((result) => {
 				// The warm verdict's notices already left through the warm seam above; only an

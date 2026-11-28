@@ -6,7 +6,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { connectProbe, daemonFor, daemonHealth, exploreViaDaemon, liveDaemons, mcpLineReader, mcpReplyKind, parseMcpReply, registeredDaemons, resetDaemonRegistryMemo, setPipeProbeForTests, socketPresent } from "../src/lib/codegraph-daemon.ts";
+import { connectProbe, daemonFor, daemonHealth, daemonRegistryReadable, exploreViaDaemon, liveDaemons, mcpLineReader, mcpReplyKind, parseMcpReply, registeredDaemons, resetDaemonRegistryMemo, setPipeProbeForTests, socketPresent } from "../src/lib/codegraph-daemon.ts";
 import type { McpReply, PipeProbeOutcome } from "../src/lib/codegraph-daemon.ts";
 import { canonicalRoot } from "../src/lib/codegraph-canonical.ts";
 
@@ -15,6 +15,16 @@ function dir(t: test.TestContext, name: string): string {
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	return cwd;
 }
+
+test("daemonRegistryReadable: a readable directory and an absent registry are readable; every other failure is not", (t) => {
+	const registry = join(dir(t, "registry-readable"), "daemons");
+	mkdirSync(registry, { recursive: true });
+	assert.equal(daemonRegistryReadable(registry), true, "a directory that can be listed answers readable");
+	assert.equal(daemonRegistryReadable(join(dir(t, "registry-absent"), "never-created")), true, "an absent registry proves nothing was ever registered");
+	const notDir = join(dir(t, "registry-not-dir"), "not-a-directory");
+	writeFileSync(notDir, "");
+	assert.equal(daemonRegistryReadable(notDir), false, "a path that is not a directory cannot be read");
+});
 
 interface FakeDaemon {
 	socketPath: string;
@@ -52,6 +62,8 @@ interface FakeDaemonOptions {
 	registryDir?: string;
 	recordName?: string;
 	startedAt?: number;
+	/** false leaves the registry empty: a daemon only the project's own pid file names. */
+	registered?: boolean;
 }
 
 function fakeDaemon(
@@ -99,7 +111,8 @@ function fakeDaemon(
 	server.on("error", rejectReady);
 	server.listen(socketPath, () => resolveReady());
 	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-	writeFileSync(join(registryDir, options.recordName ?? "record.json"), JSON.stringify({ root: project, socketPath, startedAt: options.startedAt ?? 1, pid: process.pid }));
+	// A daemon the registry does not name is left to the project's own pid file (registered: false).
+	if (options.registered !== false) writeFileSync(join(registryDir, options.recordName ?? "record.json"), JSON.stringify({ root: project, socketPath, startedAt: options.startedAt ?? 1, pid: process.pid }));
 	return { socketPath, registryDir, ready, connections: () => connections };
 }
 
@@ -425,6 +438,172 @@ test("a registry record whose pid is not a positive integer is never a live daem
 	assert.deepEqual(liveDaemons(project, registry).map((entry) => entry.socketPath), [], "pid 0 and a negative pid are process-group spellings, not daemons");
 	writeFileSync(join(registry, "real.json"), JSON.stringify({ root: project, socketPath: socket, startedAt: 1, pid: process.pid }));
 	assert.deepEqual(liveDaemons(project, registry).map((entry) => entry.socketPath), [socket], "a positive pid keeps reading as live");
+});
+
+/** The pid file the CLI's serve writes beside its socket in a project's own .codegraph: a daemon that
+ * outlived its registry record (the record removed, the registry reset while it went on serving) is
+ * still found through it (F2). */
+function writePidFile(project: string, content: string): void {
+	mkdirSync(join(project, ".codegraph"), { recursive: true });
+	writeFileSync(join(project, ".codegraph", "daemon.pid"), content);
+}
+
+/** The pid file's shape for a daemon serving through socketPath; version is not read here. */
+function pidFileRecord(socketPath: unknown, pid: unknown, startedAt = 1): string {
+	return JSON.stringify({ pid, version: "fixture", socketPath, startedAt });
+}
+
+/** A project beside an empty registry and a present socket file: only a pid file can name its daemon. */
+function pidFileProject(t: test.TestContext, name: string): { project: string; registry: string; socket: string } {
+	const registry = dir(t, name + "-registry");
+	mkdirSync(registry, { recursive: true });
+	const socket = join(registry, "daemon.sock");
+	writeFileSync(socket, "");
+	return { project: dir(t, name), registry, socket };
+}
+
+/** The sockets of the project's live daemons, newest first. */
+function liveSockets(project: string, registry: string): string[] {
+	return liveDaemons(project, registry).map((entry) => entry.socketPath);
+}
+
+test("a daemon the registry does not name is found through the project's own pid file and serves the search", async (t) => {
+	// The state report F2 caught: the registry record was gone while the daemon went on serving, so
+	// discovery answered "unavailable" and every search paid the CLI fallback and a doomed re-warm.
+	const project = dir(t, "pid-file");
+	const daemon = fakeDaemon(t, project, HELLO, INITIALIZED, ANSWER, { registered: false });
+	await daemon.ready;
+	assert.deepEqual(liveSockets(project, daemon.registryDir), [], "no record and no pid file: nothing is found");
+	writePidFile(project, pidFileRecord(daemon.socketPath, process.pid));
+	resetDaemonRegistryMemo();
+	assert.deepEqual(liveSockets(project, daemon.registryDir), [daemon.socketPath], "the pid file names the live daemon");
+	assert.deepEqual(daemonFor(project, daemon.registryDir), { alive: true, root: project }, "the daemon is alive under the project's own spelling");
+	assert.deepEqual(await exploreViaDaemon(project, "codegraph_explore", { query: "main" }, 2_000, daemon.registryDir), { status: "ok", text: "daemon answer" }, "the same liveness check and hello probe serve the search as for a registered daemon");
+});
+
+test("an absent registry directory holds no record either: the pid file still names the daemon", async (t) => {
+	const project = dir(t, "pid-file-no-registry");
+	const daemon = fakeDaemon(t, project, HELLO, INITIALIZED, ANSWER, { registered: false });
+	await daemon.ready;
+	const neverCreated = join(dir(t, "pid-file-no-registry-home"), "never-created");
+	writePidFile(project, pidFileRecord(daemon.socketPath, process.pid));
+	assert.deepEqual(daemonFor(project, neverCreated), { alive: true, root: project }, "a registry nobody ever wrote leaves the pid file to name the daemon");
+	assert.deepEqual(await exploreViaDaemon(project, "codegraph_explore", { query: "main" }, 2_000, neverCreated), { status: "ok", text: "daemon answer" }, "the pid file's daemon serves the search");
+});
+
+test("a pid file naming a dead pid is no live daemon", (t) => {
+	const { project, registry, socket } = pidFileProject(t, "pid-file-dead");
+	const exited = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+	assert.ok(typeof exited.pid === "number" && exited.pid > 0);
+	writePidFile(project, pidFileRecord(socket, exited.pid));
+	assert.deepEqual(registeredDaemons(project, registry).map((entry) => entry.socketPath), [socket], "the file still names the daemon");
+	assert.deepEqual(liveDaemons(project, registry), [], "the liveness check that filters a dead record filters a dead pid alike");
+	assert.deepEqual(daemonFor(project, registry), { alive: false, root: project }, "not alive, under the project's own spelling");
+});
+
+test("a malformed or unreadable pid file names nothing, without throwing", (t) => {
+	const control = pidFileProject(t, "pid-file-shape-control");
+	writePidFile(control.project, pidFileRecord(control.socket, process.pid));
+	assert.deepEqual(liveSockets(control.project, control.registry), [control.socket], "control: a well-formed file names the daemon");
+	const truncated = pidFileProject(t, "pid-file-truncated");
+	writePidFile(truncated.project, '{"pid":1,"socketPath":');
+	assert.deepEqual(liveSockets(truncated.project, truncated.registry), [], "truncated JSON is ignored");
+	const scalar = pidFileProject(t, "pid-file-scalar");
+	writePidFile(scalar.project, "null");
+	assert.deepEqual(liveSockets(scalar.project, scalar.registry), [], "a JSON scalar is ignored");
+	const unreadable = pidFileProject(t, "pid-file-unreadable");
+	// A directory where the file belongs: the read fails for every user, where a permission fixture
+	// would prove nothing when the suite runs as root.
+	mkdirSync(join(unreadable.project, ".codegraph", "daemon.pid"), { recursive: true });
+	assert.deepEqual(liveSockets(unreadable.project, unreadable.registry), [], "a file that cannot be read is ignored");
+});
+
+test("a pid file whose socketPath is not a non-empty string names nothing", (t) => {
+	const control = pidFileProject(t, "pid-file-socket-control");
+	writePidFile(control.project, pidFileRecord(control.socket, process.pid));
+	assert.deepEqual(liveSockets(control.project, control.registry), [control.socket], "control: a socket path names the daemon");
+	const shapes: Array<[string, unknown]> = [["absent", undefined], ["empty", ""], ["number", 42], ["null", null]];
+	for (const [shape, socketPath] of shapes) {
+		const guard = pidFileProject(t, "pid-file-socket-" + shape);
+		writePidFile(guard.project, pidFileRecord(socketPath, process.pid));
+		assert.deepEqual(liveSockets(guard.project, guard.registry), [], "a " + shape + " socketPath is ignored");
+	}
+});
+
+test("a registry record and a pid file naming the same daemon (same pid) are one candidate", async (t) => {
+	// One daemon described by both sources: the record carries the daemon's pid, as the real registry
+	// does, and the pid file is newer. Neither fact makes a second candidate.
+	const project = dir(t, "pid-file-same-daemon");
+	const registryDir = dir(t, "pid-file-same-daemon-registry");
+	const daemon = fakeDaemon(t, project + "//", HELLO, INITIALIZED, ANSWER, { registryDir, startedAt: 5 });
+	await daemon.ready;
+	writePidFile(project, pidFileRecord(daemon.socketPath, process.pid, 99));
+	assert.deepEqual(registeredDaemons(project, registryDir).map((entry) => entry.pid), [process.pid], "exactly one candidate, for the pid both sources name");
+	assert.deepEqual(daemonFor(project, registryDir), { alive: true, root: project + "//" }, "the record is the candidate kept, under the registered spelling");
+	assert.deepEqual(await exploreViaDaemon(project, "codegraph_explore", { query: "main" }, 2_000, registryDir), { status: "ok", text: "daemon answer" }, "the daemon is asked once");
+	assert.equal(daemon.connections(), 1, "one candidate opens one connection");
+});
+
+test("a dead registry record never shadows the live daemon the project's pid file names, on the same socket path", async (t) => {
+	// The shape a daemon killed without cleaning up leaves (S8-c1): its registry record survives,
+	// newest first, naming the project's one socket path, while the successor that registered
+	// nothing is named by daemon.pid alone. Both sources name the same socket, with different pids.
+	const project = dir(t, "pid-file-not-shadowed");
+	const registryDir = dir(t, "pid-file-not-shadowed-registry");
+	const daemon = fakeDaemon(t, project, HELLO, INITIALIZED, ANSWER, { registryDir, registered: false });
+	await daemon.ready;
+	const exited = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+	assert.ok(typeof exited.pid === "number" && exited.pid > 0);
+	writeFileSync(join(registryDir, "record.json"), JSON.stringify({ root: project + "//", socketPath: daemon.socketPath, startedAt: 3, pid: exited.pid }));
+	writePidFile(project, pidFileRecord(daemon.socketPath, process.pid, 2));
+	assert.deepEqual(daemonFor(project, registryDir), { alive: true, root: project }, "the liveness check passes over the dead record to the daemon the pid file names, under its own spelling");
+	assert.deepEqual(registeredDaemons(project, registryDir).map((entry) => entry.pid), [exited.pid, process.pid], "both sources are candidates, newest first: the dead record leads the list and still loses");
+	assert.deepEqual(liveSockets(project, registryDir), [daemon.socketPath], "only the live daemon remains");
+	assert.deepEqual(await exploreViaDaemon(project, "codegraph_explore", { query: "main" }, 2_000, registryDir), { status: "ok", text: "daemon answer" }, "the search is served through the daemon the pid file names");
+});
+
+test("records for other projects leave the pid file to name this project's daemon", async (t) => {
+	const project = dir(t, "pid-file-other-roots");
+	const registryDir = dir(t, "pid-file-other-roots-registry");
+	const other = dir(t, "pid-file-other-project");
+	const daemon = fakeDaemon(t, project, HELLO, INITIALIZED, ANSWER, { registryDir, registered: false });
+	await daemon.ready;
+	writeFileSync(join(registryDir, "other.json"), JSON.stringify({ root: other, socketPath: join(registryDir, "other.sock"), startedAt: 2, pid: process.pid }));
+	writePidFile(project, pidFileRecord(daemon.socketPath, process.pid));
+	assert.deepEqual(liveSockets(project, registryDir), [daemon.socketPath], "a registry listing another project only holds no record for this one");
+	assert.deepEqual(await exploreViaDaemon(project, "codegraph_explore", { query: "main" }, 2_000, registryDir), { status: "ok", text: "daemon answer" }, "the pid file's daemon serves the search");
+});
+
+test("a linked .codegraph is another checkout's index: its pid file names no daemon for this project", (t) => {
+	const control = pidFileProject(t, "pid-file-link-control");
+	writePidFile(control.project, pidFileRecord(control.socket, process.pid));
+	assert.deepEqual(liveSockets(control.project, control.registry), [control.socket], "control: the project's own .codegraph names the daemon");
+	const registry = dir(t, "pid-file-link-registry");
+	const other = dir(t, "pid-file-link-other");
+	const project = dir(t, "pid-file-link");
+	writePidFile(other, pidFileRecord(control.socket, process.pid));
+	linkDir(join(other, ".codegraph"), join(project, ".codegraph"));
+	assert.deepEqual(liveSockets(project, registry), [], "the daemon the linked pid file names serves another checkout");
+});
+
+test("the pid-file candidate lives inside the registry memo: a rewritten file is read again only after the reset", (t) => {
+	const { project, registry, socket } = pidFileProject(t, "pid-file-memo");
+	writePidFile(project, pidFileRecord(socket, process.pid, 1));
+	const read = registeredDaemons(project, registry);
+	assert.equal(read.length, 1);
+	writePidFile(project, pidFileRecord(socket, process.pid, 2));
+	assert.deepEqual(registeredDaemons(project, registry), read, "within the window the second read is the memoized first one");
+	assert.equal(read[0]?.startedAt, 1);
+	resetDaemonRegistryMemo();
+	assert.equal(registeredDaemons(project, registry)[0]?.startedAt, 2, "after the reset the rewritten file is read again");
+});
+
+test("a spent discovery deadline reads the pid file no more than a record", (t) => {
+	const { project, registry, socket } = pidFileProject(t, "pid-file-spent");
+	writePidFile(project, pidFileRecord(socket, process.pid));
+	assert.deepEqual(registeredDaemons(project, registry, process.platform, Date.now() - 1), [], "discovery inside a spent query budget answers promptly with no candidates");
+	// The prompt empty answer is partial, not a verdict: a later undated read still finds the daemon.
+	assert.deepEqual(liveSockets(project, registry), [socket]);
 });
 
 test("mcpLineReader buffers chunks, skips empty and unparseable lines, stops on a truthy reply", () => {

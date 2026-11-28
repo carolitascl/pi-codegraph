@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { windowsTaskkillPath } from "./win32-taskkill.ts";
+import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphEntry } from "./codegraph-cli-resolve.ts";
 
 /** A backslash without a backslash literal, so this file never mangles in tool transport. */
 const BS = String.fromCharCode(92);
@@ -93,10 +94,11 @@ function quoteForCmd(part: string): string {
  * only that ever marks teardown confirmed. On win32 a `.cmd` command is a batch shim Node refuses to
  * spawn without a shell, so its fixed argument vector becomes one cmd.exe-quoted command line
  * through shell:true (the repo's codegraph spawn pattern); every other command spawns as a
- * plain argument vector. Never throws: a refused spawn or an internal error is ok:false with
+ * plain argument vector, in the environment handed to it: the spawning process's own unless a
+ * direct start carries one. Never throws: a refused spawn or an internal error is ok:false with
  * the reason in stderr.
  */
-function runBounded(command: string, args: readonly string[], timeoutMs: number, shell: boolean): Promise<ExecResult> {
+function runBounded(command: string, args: readonly string[], timeoutMs: number, shell: boolean, env: NodeJS.ProcessEnv = process.env): Promise<ExecResult> {
 	return new Promise((resolve) => {
 		let settled = false;
 		let timedOut = false;
@@ -150,6 +152,7 @@ function runBounded(command: string, args: readonly string[], timeoutMs: number,
 					detached: process.platform !== "win32",
 					windowsHide: true,
 					stdio: ["ignore", "pipe", "pipe"],
+					env,
 				});
 		} catch (error) {
 			resolve({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : String(error) });
@@ -225,10 +228,20 @@ function runBounded(command: string, args: readonly string[], timeoutMs: number,
 /** The production BoundedExec: business code speaks platform-neutral commands; this runner
  * alone owns the win32 translations — npm's `.cmd` shim and the codegraph shim itself both run
  * through one cmd.exe-quoted line, because Node cannot spawn a `.cmd` without a shell on win32
- * (a plain "codegraph" spawn would ENOENT and the whole check would silently fail open). */
+ * (a plain "codegraph" spawn would ENOENT and the whole check would silently fail open). On
+ * darwin it owns the npm-shim translation: a `codegraph` whose launcher and platform bundle
+ * resolve runs the bundle's node on the entry script, never the launcher chain. */
 export const defaultExec: BoundedExec = (command, args, timeoutMs) => {
 	if (process.platform === "win32" && (command === "codegraph" || command.toLowerCase().endsWith(".cmd"))) {
 		return runBounded([command, ...args.map(quoteForCmd)].join(" "), [], timeoutMs, true);
+	}
+	// macOS: a bare `codegraph` is the npm launcher package's shim, which starts two more
+	// processes before the engine works (the bundle's sh launcher and its node). When the shim
+	// and its platform bundle resolve, the bundle's node starts the entry script directly with
+	// the launcher's own leading flags (S4); a miss keeps the launcher spawn exactly as before.
+	if (process.platform === "darwin" && command === "codegraph") {
+		const entry = resolveCodegraphEntry();
+		if (entry !== null) return runBounded(entry.node, codegraphEntryArgs(entry, args), timeoutMs, false, codegraphDirectStartEnv(process.env));
 	}
 	return runBounded(command, args, timeoutMs, false);
 };
@@ -500,8 +513,8 @@ let checkMemo: Promise<CodegraphUpdateCheck> | undefined;
  * and the first observed change reports to readiness as the update's transition. */
 let pendingUpdateFrom: string | undefined;
 
-/** Drops the process-lifetime memos (the registry lookup, the whole-check memo, any settled
- * fresh-install attempt's slot, and any deferred transition); tests only. */
+/** Drops the process-lifetime memos (the registry lookup, the whole-check memo, the install
+ * check's memo, and any deferred transition); tests only. */
 export function clearCodegraphUpdateCaches(): void {
 	latestMemo = undefined;
 	checkMemo = undefined;
@@ -645,22 +658,22 @@ export interface InstallOutcome {
  * path builds the first index. Every failure fails open: a session that cannot install keeps
  * running exactly as before, the reason says what happened.
  */
-/** The in-flight — or fenced — fresh-install attempt: concurrent readiness passes, different
- * roots but one global package, join the same run instead of racing a second installer.
- * Dropped when it settles without an unconfirmed teardown, so a later startup retries after
- * a failure instead of inheriting it; an unconfirmed-teardown outcome stays memoized as an
- * install fence for the rest of the process. */
+/** The in-flight — or settled — install check: concurrent readiness passes, different roots but
+ * one global package, join the same run instead of racing a second installer. A confirmed
+ * install stays memoized for the rest of the process, so `which codegraph` runs once per
+ * process; so does an unconfirmed-teardown outcome, as an install fence. The memo drops when
+ * the check settles on a confirmed failure, so a later startup retries instead of inheriting it. */
 let installMemo: Promise<InstallOutcome> | undefined;
 
 export function ensureCodegraphInstalled(exec: BoundedExec = defaultExec, opts: { platform?: NodeJS.Platform } = {}): Promise<InstallOutcome> {
 	if (installMemo === undefined) {
 		installMemo = runCodegraphInstallCheck(exec, opts).then((outcome) => {
-			// An unconfirmed-teardown outcome stays memoized as an install fence: every later
-			// readiness pass in this process shares it instead of starting another installer
-			// beside a possibly-surviving tree, and the next process — with the tree gone —
-			// retries fresh. Confirmed outcomes keep the memo dropped, so ordinary failures
-			// retry exactly as before.
-			if (!outcome.teardownUnconfirmed) installMemo = undefined;
+			// A confirmed install stays memoized: every later readiness pass in this process shares
+			// it, so `which` is spawned once per process. An unconfirmed-teardown outcome stays
+			// memoized as an install fence: no later pass starts another installer beside a
+			// possibly-surviving tree, and the next process — with the tree gone — retries fresh.
+			// A confirmed failure keeps the memo dropped, so it retries exactly as before.
+			if (!outcome.installed && !outcome.teardownUnconfirmed) installMemo = undefined;
 			return outcome;
 		}, (error) => {
 			installMemo = undefined;

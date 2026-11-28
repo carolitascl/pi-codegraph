@@ -334,9 +334,9 @@ export async function seedWorktreeIndex(input: SeedInput): Promise<{ outcome: Se
 				// as a failed snapshot's, while the rejection itself still propagates unchanged.
 				seedMarker(log, `SEED_SYNC_MS=${Date.now() - syncStartedAt}`);
 			}
-			// The staging project deliberately has no source files, so a sync that removed
-			// tracked entries emptied the staged index without reconciling anything: exit 0
-			// or not, that report is a failed validation and never a seedable database.
+			// Exit 0 or not, a report that lost a tracked entry still staged is a failed validation and
+			// never a seedable database; entries the runner dropped for files the worktree lacks are
+			// prunes, not losses, and validate.
 			const synced = report === true || (typeof report === "object" && report.ok === true && report.removedEntries !== true);
 			if (!synced) {
 				// A torn or stale snapshot fails the validating sync in staging, and so does a

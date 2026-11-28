@@ -47,29 +47,41 @@ const modernTail = (rel: string): string =>
 	'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% | "%_prog%"  "%dp0%' + BS + rel + '" %*';
 const plainTail = (rel: string): string => '"%_prog%"  "%dp0%' + BS + rel + '" %*';
 
-/** An in-memory Windows world: the platform, PATH, and a file table. A null text means the file
- * exists but cannot be read. Every resolution starts from a cleared cache (the process-lifetime
- * memo is shared state under test, not a per-test fixture). */
-function fakeWorld(input: { platform?: NodeJS.Platform; path?: string; files: Array<[string, string | null]> }): {
+/** An in-memory world: the platform, the architecture, PATH, a file table, and the symbolic
+ * links between them (a macOS launcher is a link to its package's shim). A null text means the
+ * file exists but cannot be read. Every resolution starts from a cleared cache (the process-
+ * lifetime memo is shared state under test, not a per-test fixture). */
+function fakeWorld(input: { platform?: NodeJS.Platform; arch?: string; path?: string; files: Array<[string, string | null]>; links?: Array<[string, string]> }): {
 	io: ResolveCodegraphIo;
-	probes: { path: number; exists: string[] };
+	probes: { path: number; exists: string[]; realpaths: string[] };
 } {
 	const table = new Map(input.files);
-	const probes = { path: 0, exists: [] as string[] };
+	const links = new Map(input.links ?? []);
+	const probes = { path: 0, exists: [] as string[], realpaths: [] as string[] };
 	const io: ResolveCodegraphIo = {
 		platform: () => input.platform ?? "win32",
+		arch: () => input.arch ?? "arm64",
 		pathEnv: () => {
 			probes.path += 1;
 			return input.path ?? "";
 		},
 		exists: (path) => {
 			probes.exists.push(path);
-			return table.has(path);
+			return table.has(path) || links.has(path);
 		},
 		read: (path) => {
 			const text = table.get(path);
 			if (typeof text !== "string") throw new Error(`unreadable fixture: ${path}`);
 			return text;
+		},
+		realpath: (path) => {
+			probes.realpaths.push(path);
+			const target = links.get(path);
+			// A link answers its target and any other existing file is its own real path, as
+			// realpathSync.native would answer; nothing else resolves.
+			if (target !== undefined) return target;
+			if (table.has(path)) return path;
+			throw new Error("unresolvable fixture: " + path);
 		},
 	};
 	return { io, probes };
@@ -439,5 +451,105 @@ test("resolveCodegraphShimState: a colocated codegraph.exe preempts the shim and
 	// A bare `codegraph` resolves codegraph.exe first under the default PATHEXT order, so the
 	// .cmd is not what actually runs and must not be reported as a proven entry.
 	assert.deepEqual(resolveCodegraphShimState(io), { status: "rejected" });
+});
+
+/** One macOS installation as a bare spawn meets it: a bin directory whose `codegraph` links to
+ * the launcher package's npm-shim.js, and the platform bundle beside that package holding the
+ * node and the entry script the bundle's own bin/codegraph execs. In memory only. */
+const MAC_BIN = "/fixture/bin";
+const MAC_SCOPE = "/fixture/node_modules/@colbymchenry";
+const MAC_SHIM = MAC_SCOPE + "/codegraph/npm-shim.js";
+const MAC_BUNDLE = MAC_SCOPE + "/codegraph-darwin-arm64";
+const MAC_NODE = MAC_BUNDLE + "/node";
+const MAC_SCRIPT = MAC_BUNDLE + "/lib/dist/bin/codegraph.js";
+/** The flags the bundle's own bin/codegraph execs its node with, in its order. */
+const MAC_NODE_ARGS = ["--liftoff-only", "--disable-warning=ExperimentalWarning", "--max-semi-space-size=16"];
+const MAC_ENTRY = { node: MAC_NODE, nodeArgs: MAC_NODE_ARGS, script: MAC_SCRIPT };
+
+/** The files of an intact installation: the shim and both bundle files. */
+const macFiles = (): Array<[string, string | null]> => [[MAC_SHIM, "#!/usr/bin/env node"], [MAC_NODE, ""], [MAC_SCRIPT, "cli"]];
+/** The launcher on PATH: a link to the package's shim, the way a global install leaves it. */
+const MAC_LAUNCHER: Array<[string, string]> = [[MAC_BIN + "/codegraph", MAC_SHIM]];
+
+test("resolveCodegraphShimState: on darwin the npm-shim launcher resolves to the platform bundle's node and entry script", () => {
+	clearCodegraphResolveCache();
+	const { io, probes } = fakeWorld({ platform: "darwin", path: "/usr/bin:" + MAC_BIN, files: macFiles(), links: MAC_LAUNCHER });
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "entry", entry: MAC_ENTRY }, "the bundle's node, the launcher's leading flags in its order, and the entry script");
+	assert.deepEqual(probes.realpaths, [MAC_BIN + "/codegraph"], "the launcher's real path — not its PATH spelling — names the package");
+	assert.deepEqual(probes.exists, ["/usr/bin/codegraph", MAC_BIN + "/codegraph", MAC_NODE, MAC_SCRIPT], "the scan passes the launcher-less entry, then asks for both bundle files");
+	clearCodegraphResolveCache();
+
+	// The bundle is the one named after the running architecture, exactly as the shim computes it.
+	const x64 = MAC_SCOPE + "/codegraph-darwin-x64";
+	const x64Files: Array<[string, string | null]> = [[MAC_SHIM, "shim"], [x64 + "/node", ""], [x64 + "/lib/dist/bin/codegraph.js", "cli"]];
+	const intel = fakeWorld({ platform: "darwin", arch: "x64", path: MAC_BIN, files: x64Files, links: MAC_LAUNCHER });
+	assert.deepEqual(resolveCodegraphEntry(intel.io), { node: x64 + "/node", nodeArgs: MAC_NODE_ARGS, script: x64 + "/lib/dist/bin/codegraph.js" });
+	clearCodegraphResolveCache();
+});
+
+test("resolveCodegraphShimState: on darwin a missing piece of the platform bundle is a miss", () => {
+	const cases: Array<[string, Array<[string, string | null]>]> = [
+		["the bundle's node is absent", [[MAC_SHIM, "shim"], [MAC_SCRIPT, "cli"]]],
+		["the entry script is absent", [[MAC_SHIM, "shim"], [MAC_NODE, ""]]],
+	];
+	for (const [name, files] of cases) {
+		clearCodegraphResolveCache();
+		const { io } = fakeWorld({ platform: "darwin", path: MAC_BIN, files, links: MAC_LAUNCHER });
+		assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" }, name + ": only the launcher can fetch and start what is missing, so the launcher keeps the spawn");
+	}
+	clearCodegraphResolveCache();
+});
+
+test("resolveCodegraphShimState: on darwin any launcher but the package's npm-shim.js is a miss, and the first PATH hit decides", () => {
+	const laterBin = "/fixture/other-bin";
+	const cases: Array<[string, string, Array<[string, string]>]> = [
+		["a plain script named codegraph", MAC_BIN + "/codegraph", []],
+		["a link straight to a bundle's own bin/codegraph", MAC_BUNDLE + "/bin/codegraph", [[MAC_BIN + "/codegraph", MAC_BUNDLE + "/bin/codegraph"]]],
+		["a link to another script of the package", MAC_SCOPE + "/codegraph/cli.js", [[MAC_BIN + "/codegraph", MAC_SCOPE + "/codegraph/cli.js"]]],
+	];
+	for (const [name, real, links] of cases) {
+		clearCodegraphResolveCache();
+		// An intact installation sits later on PATH: the spawn runs the FIRST launcher, so the
+		// resolution must not borrow the later shim's entry.
+		const { io, probes } = fakeWorld({ platform: "darwin", path: MAC_BIN + ":" + laterBin, files: [...macFiles(), [real, ""]], links: [...links, [laterBin + "/codegraph", MAC_SHIM]] });
+		assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" }, name + ": an unrecognized launcher keeps its own spawn");
+		assert.equal(probes.realpaths.includes(laterBin + "/codegraph"), false, name + ": the scan stops at the first launcher on PATH");
+	}
+	clearCodegraphResolveCache();
+});
+
+test("resolveCodegraphShimState: on darwin a PATH without a launcher is a miss, memoized like every other answer", () => {
+	clearCodegraphResolveCache();
+	const { io, probes } = fakeWorld({ platform: "darwin", path: "/usr/bin:/fixture/empty-bin", files: macFiles(), links: MAC_LAUNCHER });
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" });
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" });
+	assert.equal(probes.path, 1, "a miss is memoized for the process: PATH is read once");
+	assert.deepEqual(probes.realpaths, [], "nothing was resolved");
+	clearCodegraphResolveCache();
+});
+
+test("resolveCodegraphShimState: on darwin a memoized entry whose node or script vanished re-resolves to a miss that then stays memoized", () => {
+	clearCodegraphResolveCache();
+	let files = new Set(macFiles().map(([path]) => path));
+	const links = new Map(MAC_LAUNCHER);
+	const io: ResolveCodegraphIo = {
+		platform: () => "darwin",
+		arch: () => "arm64",
+		pathEnv: () => "/usr/bin:" + MAC_BIN,
+		exists: (path) => files.has(path) || links.has(path),
+		read: () => "",
+		realpath: (path) => {
+			const target = links.get(path);
+			if (target !== undefined) return target;
+			if (files.has(path)) return path;
+			throw new Error("unresolvable fixture: " + path);
+		},
+	};
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "entry", entry: MAC_ENTRY });
+	files = new Set([MAC_SHIM, MAC_SCRIPT]);
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" }, "a vanished bundle node is never served: the launcher keeps the spawn and can self-heal");
+	files = new Set(macFiles().map(([path]) => path));
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" }, "the miss stays memoized for the process, as on win32");
+	clearCodegraphResolveCache();
 });
 

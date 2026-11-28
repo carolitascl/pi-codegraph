@@ -1,10 +1,10 @@
 # pi-codegraph
 
-Standalone local Pi package: the CodeGraph runtime, the `codegraph` tool and the codegraph-first gates, carried out of Gentle Shell (`gentle-pi`, branch `repair/slice-9`).
+Standalone local Pi package: the CodeGraph runtime, the `codegraph` tool and the codegraph-first gates.
 
 ## Install (local)
 
-- Add this directory to `packages` in `~/.pi/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
+- Add clone directory to `packages` in `~/.pi/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
 - The Pi host package is a peer dependency and is never bundled; Pi supplies it at load time.
 
 ## Layout
@@ -12,21 +12,24 @@ Standalone local Pi package: the CodeGraph runtime, the `codegraph` tool and the
 - `src/index.ts`: extension entry point (the `pi.extensions` manifest entry).
 - `src/extensions/codegraph-tools.ts`: the `codegraph` tool and its session wiring.
 - `src/extensions/codegraph-first-gate.ts`: the codegraph-first gates.
-- `src/lib/`: the runtime modules (daemon, leases, readiness, seeding, update, mcp.json exposure, canonical roots, CLI resolution, worktree identity).
+- `src/lib/`: the runtime modules (daemon, leases, readiness, seeding, update, mcp.json exposure, agent tools, canonical roots, CLI resolution, worktree identity, win32 taskkill path).
 - `tests/`: behavior tests, run with `bun test`.
+- `skills/codegraph-first/`: the `codegraph-first` skill the model reads (the `pi.skills` manifest entry).
 
 ## What it enforces
 
 The rules below are applied at run time and reset at every user prompt. The `codegraph-first` skill in this package explains each one to the model.
 
-- **Codegraph before search**: until a `codegraph` query or explore has finished in the prompt, the `grep` and `find` tools and bash commands running rg, grep, fd, find, ag or ack are blocked. A failed query still counts. Nothing is blocked in a workspace without `.codegraph/codegraph.db`.
-- **Codegraph before memory**: `mem_context`, `mem_search` and `mem_get_observation` wait for the prompt's first query or explore and never interleave a running graph call.
-- **MCP explore cap**: a direct `mcp__codegraph__codegraph_explore` call is clamped to `maxFiles` 4, because larger results exceed Pi's 20 KB MCP limit; codemode scripts are not clamped.
-- **The index is maintained for you**: the first search of each prompt syncs; the tool has no `init` operation and creates the index on demand when it is absent in a project root (`.git` plus a marker file such as `package.json`); a linked worktree is seeded from its main checkout; `codegraph index` or `init` from bash is blocked while an index exists (`GENTLE_CODEGRAPH_ALLOW_INDEX=1` overrides); a codegraph update deletes and rebuilds `.codegraph` once.
+- **Searches are never blocked**: `grep`, `find` and `ls` calls and bash commands running rg, grep, fd, find, ag or ack run as issued. A search only arms the memory gate below, until a query or explore finalizes; a failed query or explore still counts.
+- **Codegraph before memory**: `mem_context`, `mem_search` and `mem_get_observation` are blocked while a codegraph call is in flight, when the tool batch of a turn lists the read beside a codegraph call or a search, and after the prompt has searched until a query or explore finalizes. A memory-only prompt is never gated, and nothing is gated in a workspace without `.codegraph/codegraph.db`.
+- **MCP explore**: a direct `mcp__codegraph__codegraph_explore` call is not clamped: pass `maxFiles` 4 or fewer, because larger results exceed Pi's 20 KB MCP limit.
+- **The index is maintained for you**: the first search of each prompt syncs and later searches inside a short freshness window reuse the synced index; the tool has no `init` operation and creates the index on demand when it is absent in a project root (`.git` plus a marker file such as `package.json`); a linked worktree is seeded from its main checkout; `codegraph index` or `init` from bash is blocked while an index exists (`GENTLE_CODEGRAPH_ALLOW_INDEX=1` overrides); a codegraph update deletes and rebuilds `.codegraph` once.
 - **Automatic updates**: a missing codegraph binary is installed (bun, npm, then pnpm) and updated to the latest release at session start.
+- **Daemon lifetime**: the server the extension warms up for a project exits 60 seconds after its last request (the CLI's own idle timeout, which the extension sets on that spawn unless the environment already sets `CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS`); servers started by the CLI itself or by an MCP host keep the CLI's defaults, 300 seconds idle and 600 seconds for a project held by an MCP server.
 - **MCP exposure**: an existing `codegraph` entry in `~/.pi/agent/mcp.json` (and in `~/.gentle-shell/agent/mcp.json`, when that file exists) gets `"exposure": "direct"`; no entry is ever created.
+- **Agent tools**: every `gentle-ai-*.md` agent definition in `~/.pi/agent/agents` and in `~/.gentle-shell/agent/agents` (when that directory exists) gets `codegraph` and the MCP server prefix `mcp__codegraph` in its `tools` list, each only when missing: `codegraph` right after `find`, the prefix as the last item; a definition without a `tools` block list is never rewritten, and a definition whose file name does not start with `gentle-ai-` is never read or rewritten. The prefix is the form the subagent launcher expands (`mcp__<server>` becomes `codemode`, `tool_search` and the matching `mcp__codegraph__*` tools); a fully-qualified name such as `mcp__codegraph__codegraph_explore`, or a bare MCP tool name, in a definition is dropped before the child starts.
 
-Environment overrides: `GENTLE_CODEGRAPH_MEMORY_GATE=1|0`, `GENTLE_CODEGRAPH_ALLOW_INDEX=1`.
+Environment overrides: `GENTLE_CODEGRAPH_MEMORY_GATE=1|0`, `GENTLE_CODEGRAPH_ALLOW_INDEX=1`; `GENTLE_PI_AGENTS_CHILD=1` marks a subagent child, which never starts an index operation and never patches user config; `GENTLE_PI_AGENT_HOME` (then `PI_CODING_AGENT_DIR`) and `GENTLE_SHELL_HOME` move the Pi agent home and the Gentle Shell home that mcp.json and the agent definitions are read from.
 
 ## Development
 

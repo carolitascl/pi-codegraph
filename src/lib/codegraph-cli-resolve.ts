@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { posix } from "node:path";
 
 /** A backslash without a backslash literal, so this file never mangles in tool transport. */
 const BS = String.fromCharCode(92);
@@ -6,42 +7,67 @@ const BS = String.fromCharCode(92);
 /** The npm cmd-shim file the resolver targets: exactly the file cmd.exe finds for bare `codegraph`. */
 const SHIM_NAME = "codegraph.cmd";
 
-/** The direct-spawn target of a resolved npm cmd-shim. */
+/** The launcher file the darwin resolution targets on PATH: the bare `codegraph` a POSIX spawn
+ * finds first. */
+const POSIX_LAUNCHER_NAME = "codegraph";
+/** The launcher layout verified on this machine, in a bun global install: the launcher package
+ * under `node_modules/@colbymchenry/codegraph`, its npm-shim.js linked to as `codegraph`,
+ * spawning the launcher of the platform bundle that sits in the sibling directory. Only this
+ * layout is proven: a launcher that does not resolve to it, both bundle files beside the
+ * package, is a miss. */
+const NPM_SHIM_LAYOUT = "node_modules/@colbymchenry/codegraph/npm-shim.js";
+/** The leading arguments the bundle's own bin/codegraph passes to its node, in its order. */
+const DARWIN_NODE_ARGS = ["--liftoff-only", "--disable-warning=ExperimentalWarning", "--max-semi-space-size=16"] as const;
+
+/** The direct-spawn target of a resolved launcher: npm's cmd-shim, or the macOS npm-shim package. */
 export interface CodegraphEntry {
 	/** The node executable to run: `%dp0%\node.exe` beside the shim when one exists, else the bare "node". */
 	node: string;
+	/** The arguments the launcher itself passes to node before the script — the flags the macOS
+	 * bundle's own launcher execs it with; absent when the launcher passes none, as npm's
+	 * cmd-shim does. */
+	nodeArgs?: readonly string[];
 	/** The JS entrypoint the shim invokes, in the shim's own `%dp0%`-substituted spelling. */
 	script: string;
 }
 
-/** What the resolution proved about the first `codegraph.cmd` cmd.exe would run: a proven
+/** What the resolution proved about the first launcher a bare `codegraph` runs — the first
+ * `codegraph.cmd` cmd.exe finds, or on darwin the first `codegraph` on PATH: a proven
  * direct-spawn entry; a first shim that exists but cannot be proven (rejected — its
  * invocation carries something a direct spawn cannot reproduce, or a same-directory
  * codegraph.exe takes precedence for bare `codegraph`, so a consumer must keep the shim's
- * own spawn and never substitute another target for it); or no shim on PATH at all
- * (miss). */
+ * own spawn and never substitute another target for it); or no launcher the resolution
+ * handles on PATH at all (miss — on darwin every launcher but the npm shim is one too). */
 export type CodegraphShimResolution =
 	| { status: "entry"; entry: CodegraphEntry }
 	| { status: "rejected" }
 	| { status: "miss" };
 
-/** The process view the resolution needs; injectable so tests resolve off a Windows host. */
+/** The process view the resolution needs; injectable so tests resolve off a Windows or macOS host. */
 export interface ResolveCodegraphIo {
-	/** The platform: only "win32" resolves, anything else returns null before PATH is touched. */
+	/** The platform: "win32" and "darwin" resolve; on any other platform resolveCodegraphShimState
+	 * answers a miss and resolveCodegraphEntry null, both before PATH is touched. */
 	platform(): NodeJS.Platform;
-	/** The PATH variable (either Windows spelling); split on ";" with cmd.exe's tolerance. */
+	/** The architecture, which names the macOS platform bundle beside the launcher package. */
+	arch(): string;
+	/** The PATH variable (either Windows spelling); split on ";" with cmd.exe's tolerance, or on ":" like a POSIX shell. */
 	pathEnv(): string | undefined;
 	/** Whether a path exists; every existence question the resolution asks goes through here. */
 	exists(path: string): boolean;
 	/** The shim file's text; may throw when unreadable, which the resolution treats as unprovable. */
 	read(path: string): string;
+	/** A path with its symbolic links resolved, the way the launcher itself finds its directory;
+	 * may throw when it cannot be resolved, which the darwin resolution treats as a miss. */
+	realpath(path: string): string;
 }
 
 const defaultIo: ResolveCodegraphIo = {
 	platform: () => process.platform,
+	arch: () => process.arch,
 	pathEnv: () => process.env.Path ?? process.env.PATH,
 	exists: (path) => existsSync(path),
 	read: (path) => readFileSync(path, "utf8"),
+	realpath: (path) => realpathSync.native(path),
 };
 
 /** One PATH entry with cmd.exe's tolerance: surrounding whitespace and one pair of quotes off. */
@@ -173,10 +199,41 @@ function parseCmdShim(text: string, shimDir: string, exists: (path: string) => b
 	return { node: exists(nodeBesideShim) ? nodeBesideShim : "node", script };
 }
 
-/** The resolution proper: win32-only, the first codegraph.cmd on PATH proven, rejected, or a
- * miss. Never throws. */
+/** The darwin resolution: the first `codegraph` on PATH — the one a bare spawn runs — proven
+ * as the npm launcher package's own shim script (through its symbolic link), whose sibling
+ * platform bundle holds both the node and the entry script the bundle's launcher execs.
+ * Anything else is a miss, so the caller keeps the launcher exactly as before: no launcher on
+ * PATH; a launcher of another shape at the first hit — a plain script, a link straight to a
+ * bundle's own bin/codegraph — where the scan stops because the spawn runs that one, never a
+ * later directory's shim; a bundle piece missing, which only the shim itself can fetch and
+ * start. Never throws. */
+function resolveDarwinLauncherWith(io: ResolveCodegraphIo): CodegraphShimResolution {
+	for (const entry of (io.pathEnv() ?? "").split(":")) {
+		const dir = stripPathEntry(entry);
+		if (dir.length === 0) continue;
+		const launcherPath = posix.join(dir, POSIX_LAUNCHER_NAME);
+		if (!io.exists(launcherPath)) continue;
+		try {
+			const shim = io.realpath(launcherPath);
+			if (!shim.endsWith("/" + NPM_SHIM_LAYOUT)) return { status: "miss" };
+			const bundle = posix.join(posix.dirname(posix.dirname(shim)), "codegraph-" + io.platform() + "-" + io.arch());
+			const node = posix.join(bundle, "node");
+			const script = posix.join(bundle, "lib", "dist", "bin", "codegraph.js");
+			if (!io.exists(node) || !io.exists(script)) return { status: "miss" };
+			return { status: "entry", entry: { node, nodeArgs: DARWIN_NODE_ARGS, script } };
+		} catch {
+			return { status: "miss" };
+		}
+	}
+	return { status: "miss" };
+}
+
+/** The resolution proper: darwin and win32 only — the first launcher on PATH proven, rejected
+ * (win32), or a miss. Never throws. */
 function resolveCodegraphEntryWith(io: ResolveCodegraphIo): CodegraphShimResolution {
-	if (io.platform() !== "win32") return { status: "miss" };
+	const platform = io.platform();
+	if (platform === "darwin") return resolveDarwinLauncherWith(io);
+	if (platform !== "win32") return { status: "miss" };
 	const entries = (io.pathEnv() ?? "").split(";");
 	for (const entry of entries) {
 		const dir = stripPathEntry(entry);
@@ -208,9 +265,10 @@ function resolveCodegraphEntryWith(io: ResolveCodegraphIo): CodegraphShimResolut
 let cached: CodegraphShimResolution | undefined;
 
 /**
- * Resolves what cmd.exe's first `codegraph.cmd` on PATH proves, once per process: a proven
- * shim's direct-spawn entry, a rejection when the first shim exists but cannot be proven, or
- * a miss when no shim is on PATH (and off win32). The memo holds for the whole process and
+ * Resolves what the first `codegraph` launcher on PATH proves — cmd.exe's `codegraph.cmd`, or on
+ * darwin the npm-shim launcher — once per process: a proven shim's direct-spawn entry, a
+ * rejection when the first shim exists but cannot be proven, or a miss when no launcher the
+ * resolution handles is on PATH (and on every other platform). The memo holds for the whole process and
  * covers rejections and misses alike, so a PATH or shim that changes mid-run cannot produce
  * two different answers — with two exceptions: a memoized entry whose script has since
  * vanished is re-resolved, because serving it would start node on a removed entrypoint (a
@@ -239,13 +297,27 @@ export function resolveCodegraphShimState(io: ResolveCodegraphIo = defaultIo): C
 
 /**
  * The entry projection of resolveCodegraphShimState: the proven direct-spawn target, or null.
- * Callers that only need "can I spawn directly" treat null as "keep the shim's cmd.exe spawn"; a caller
- * that must not substitute anything for the shim cmd.exe would run consults the state, whose
+ * Callers that only need "can I spawn directly" treat null as "keep the launcher's own spawn"; a caller
+ * that must not substitute anything for the launcher cmd.exe would run consults the state, whose
  * rejection says the first shim exists while its invocation stays unproven.
  */
 export function resolveCodegraphEntry(io: ResolveCodegraphIo = defaultIo): CodegraphEntry | null {
 	const state = resolveCodegraphShimState(io);
 	return state.status === "entry" ? state.entry : null;
+}
+
+/** The argument vector a direct start hands the entry's node: the launcher's own leading
+ * arguments, the entry script, then the CLI arguments — the argv the launcher itself builds. */
+export function codegraphEntryArgs(entry: CodegraphEntry, args: readonly string[]): string[] {
+	return [...(entry.nodeArgs ?? []), entry.script, ...args];
+}
+
+/** The environment of a direct start: the spawning process's own, plus the host pid the npm
+ * launcher would have set — its parent's, which for a direct start is the spawning process
+ * itself — unless the variable is already set (non-empty, as the bundle's own launcher reads
+ * it: an empty value is no host pid). The engine's orphan watchdog polls that pid. */
+export function codegraphDirectStartEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return env.CODEGRAPH_HOST_PPID ? env : { ...env, CODEGRAPH_HOST_PPID: String(process.pid) };
 }
 
 /** Drops the process-lifetime memo; the next resolution re-reads the platform, PATH, and shim. */

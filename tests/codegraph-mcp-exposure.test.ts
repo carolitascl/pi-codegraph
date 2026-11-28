@@ -815,6 +815,104 @@ test("ensureDirectExposure: the splice reaches the codegraph entry alone, past d
 	}
 });
 
+test("ensureDirectExposure: a pretty-printed entry takes the field on its own line at the sibling indent", () => {
+	// A multi-line entry keeps its shape: the field lands at the indent the entry's existing
+	// keys already use, with a trailing comma, and every other byte of the document survives.
+	const raw = `{
+  "mcpServers": {
+    "codegraph": {
+      "command": "codegraph",
+      "args": ["serve", "--mcp"]
+    },
+    "context7": {
+      "command": "npx"
+    }
+  }
+}
+`;
+	const { io, writes } = harness({ "/f": raw });
+	assert.equal(ensureDirectExposure("/f", io).outcome, "added");
+	assert.equal(
+		writes.get("/f"),
+		`{
+  "mcpServers": {
+    "codegraph": {
+      "exposure": "direct",
+      "command": "codegraph",
+      "args": ["serve", "--mcp"]
+    },
+    "context7": {
+      "command": "npx"
+    }
+  }
+}
+`,
+		"the field sits on its own line at the sibling indent with a trailing comma and every sibling byte is preserved",
+	);
+});
+
+test("ensureDirectExposure: an empty multi-line entry takes the field alone at the child indent", () => {
+	// An entry written as an open brace, a line, and a closing brace grows the field between
+	// them: the child indent is the entry's own indent plus two spaces, and a lone field takes
+	// no trailing comma.
+	const raw = `{
+  "mcpServers": {
+    "codegraph": {
+    }
+  }
+}
+`;
+	const { io, writes } = harness({ "/f": raw });
+	assert.equal(ensureDirectExposure("/f", io).outcome, "added");
+	assert.equal(
+		writes.get("/f"),
+		`{
+  "mcpServers": {
+    "codegraph": {
+      "exposure": "direct"
+    }
+  }
+}
+`,
+		"the three-line form keeps the entry's braces on their own lines with no trailing comma",
+	);
+});
+
+test("ensureDirectExposure: a CRLF document's inserted lines end with carriage returns like the rest of the file", () => {
+	const raw = `{
+  "mcpServers": {
+    "codegraph": {
+      "command": "codegraph"
+    },
+    "context7": {
+      "command": "npx"
+    }
+  }
+}
+`.replaceAll("\n", "\r\n");
+	const { io, writes } = harness({ "/f": raw });
+	assert.equal(ensureDirectExposure("/f", io).outcome, "added");
+	const text = writes.get("/f")!;
+	assert.ok(text.includes('"exposure": "direct",\r\n'), "the inserted field line ends with a carriage return");
+	assert.ok(!text.includes('"exposure": "direct",\n'), "no inserted line ends with a bare newline");
+	assert.equal(
+		text,
+		`{
+  "mcpServers": {
+    "codegraph": {
+      "exposure": "direct",
+      "command": "codegraph"
+    },
+    "context7": {
+      "command": "npx"
+    }
+  }
+}
+`.replaceAll("\n", "\r\n"),
+		"the whole document keeps CRLF line endings with the field spliced in",
+	);
+});
+
 test("takeOverStaleConfigLock: a restore the filesystem refuses keeps the displaced record recoverable", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "codegraph-mcp-exposure-takeover-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
