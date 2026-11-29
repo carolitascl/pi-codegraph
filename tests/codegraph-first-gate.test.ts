@@ -2127,7 +2127,7 @@ function armSearch(handlers: Map<string, Handler>, id = "auto-credit-search"): v
 	fire(handlers, "tool_result", { toolCallId: id });
 }
 
-test("(ag) auto-credit: a memory read in a searched prompt is admitted after the gate consults codegraph once", async (t) => {
+test("(bk) auto-credit: a memory read in a searched prompt is admitted after the gate consults codegraph once", async (t) => {
 	const handlers = installGate(t);
 	const consulted: string[] = [];
 	recordConsults(t, consulted);
@@ -2146,7 +2146,7 @@ test("(ag) auto-credit: a memory read in a searched prompt is admitted after the
 	assert.deepEqual(consulted, [cwd, cwd], "a new prompt that searched consults again");
 });
 
-test("(ah) auto-credit: a consult that throws still admits the read and credits the prompt", async (t) => {
+test("(bl) auto-credit: a consult that throws still admits the read and credits the prompt", async (t) => {
 	const handlers = installGate(t);
 	const consulted: string[] = [];
 	recordConsults(t, consulted, true);
@@ -2156,7 +2156,7 @@ test("(ah) auto-credit: a consult that throws still admits the read and credits 
 	assert.deepEqual(consulted, [fireCtx?.cwd]);
 });
 
-test("(ai) auto-credit: a gate turned off by the override consults nothing", async (t) => {
+test("(bm) auto-credit: a gate turned off by the override consults nothing", async (t) => {
 	const handlers = installGate(t);
 	const consulted: string[] = [];
 	recordConsults(t, consulted);
@@ -2166,7 +2166,7 @@ test("(ai) auto-credit: a gate turned off by the override consults nothing", asy
 	assert.deepEqual(consulted, [], "no consult while the gate is off");
 });
 
-test("(aj) auto-credit: without an index the gate does not apply, so nothing is consulted", async (t) => {
+test("(bn) auto-credit: without an index the gate does not apply, so nothing is consulted", async (t) => {
 	const handlers = installGate(t, false);
 	const consulted: string[] = [];
 	recordConsults(t, consulted);
@@ -2175,7 +2175,7 @@ test("(aj) auto-credit: without an index the gate does not apply, so nothing is 
 	assert.deepEqual(consulted, [], "no index, no gate, no consult");
 });
 
-test("(ak) auto-credit: a forced gate consults even without an index", async (t) => {
+test("(bo) auto-credit: a forced gate consults even without an index", async (t) => {
 	const handlers = installGate(t, false);
 	const consulted: string[] = [];
 	recordConsults(t, consulted);
@@ -2185,7 +2185,7 @@ test("(ak) auto-credit: a forced gate consults even without an index", async (t)
 	assert.deepEqual(consulted, [fireCtx?.cwd], "=1 forces the gate on, so its consult runs too");
 });
 
-test("(al) auto-credit never replaces the two remaining refusals: a read beside an in-flight graph execution, or in a batch mixing the read with a graph call", async (t) => {
+test("(bp) auto-credit never replaces the two remaining refusals: a read beside an in-flight graph execution, or in a batch mixing the read with a graph call", async (t) => {
 	const handlers = installGate(t);
 	const consulted: string[] = [];
 	recordConsults(t, consulted);
@@ -2206,7 +2206,7 @@ test("(al) auto-credit never replaces the two remaining refusals: a read beside 
 	assert.deepEqual(consulted, [], "with no consult either");
 });
 
-test("(am) auto-credit: a batch listing the read with a workspace search is admitted after one consult", async (t) => {
+test("(bq) auto-credit: a batch listing the read with a workspace search is admitted after one consult", async (t) => {
 	const handlers = installGate(t);
 	const consulted: string[] = [];
 	recordConsults(t, consulted);
@@ -2217,4 +2217,59 @@ test("(am) auto-credit: a batch listing the read with a workspace search is admi
 	] } });
 	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m1" }), undefined, "admitted once the gate consulted for it");
 	assert.deepEqual(consulted, [fireCtx?.cwd]);
+});
+
+test("(br) search-first: the prompt's first workspace search is admitted only after the gate consulted once; later searches and reads run at once", async (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	const first = fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s1", input: { pattern: "lease" } });
+	assert.ok(first instanceof Promise, "the first search waits on the gate's consult");
+	assert.equal(await first, undefined, "admitted once the consult settled: searches are never blocked");
+	assert.deepEqual(consulted, [fireCtx?.cwd], "one consult before the first search");
+	assert.equal(fire(handlers, "tool_call", { toolName: "find", toolCallId: "s2", input: { pattern: "*.ts" } }), undefined, "a later search runs at once");
+	assert.equal(fire(handlers, "tool_call", { toolName: "ls", toolCallId: "s3", input: {} }), undefined);
+	assert.deepEqual(consulted, [fireCtx?.cwd], "no second consult");
+	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a memory read after the credited search runs with no consult of its own");
+	assert.deepEqual(consulted, [fireCtx?.cwd]);
+});
+
+test("(bs) search-first: a bash search command consults before it runs; a bash command that is no search consults nothing", async (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	assert.equal(fire(handlers, "tool_call", { toolName: "bash", toolCallId: "b0", input: { command: "git status --short" } }), undefined, "a bash command that runs no search tool is admitted untouched");
+	assert.deepEqual(consulted, [], "no consult for a non-search");
+	const search = fire(handlers, "tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "rg -n lease lib" } });
+	assert.ok(search instanceof Promise, "a bash search waits on the consult");
+	assert.equal(await search, undefined);
+	assert.deepEqual(consulted, [fireCtx?.cwd], "one consult before the bash search ran");
+});
+
+test("(bt) search-first: a search while a query is in flight runs at once - the graph is already running - and the finalized query's credit holds", async (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "q1", args: { operation: "query", query: "lease" } });
+	assert.equal(fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s1", input: { pattern: "lease" } }), undefined, "admitted synchronously beside the in-flight query");
+	assert.deepEqual(consulted, [], "no consult beside a running graph execution");
+	fire(handlers, "tool_result", { toolCallId: "q1", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "q1", result: { ok: true } });
+	assert.equal(fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s2", input: { pattern: "lease" } }), undefined);
+	assert.deepEqual(consulted, [], "the finalized query credited the prompt: still no consult");
+});
+
+test("(bu) search-first: a gate turned off by the override consults nothing for a search", async (t) => {
+	const handlers = installGate(t);
+	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "0";
+	assert.equal(fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s1", input: { pattern: "lease" } }), undefined);
+	assert.deepEqual(consulted, [], "gate off: no consult");
+});
+
+test("(bv) search-first: without an index a search consults nothing; a forced gate consults", async (t) => {
+	const handlers = installGate(t, false);
+	assert.equal(fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s1", input: { pattern: "lease" } }), undefined);
+	assert.deepEqual(consulted, [], "no index, no gate, no consult");
+	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "1";
+	const forced = fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s2", input: { pattern: "lease" } });
+	assert.ok(forced instanceof Promise, "=1 forces the gate on: the search waits on the consult");
+	assert.equal(await forced, undefined);
+	assert.deepEqual(consulted, [fireCtx?.cwd], "one consult");
 });

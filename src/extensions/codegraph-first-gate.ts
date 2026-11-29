@@ -5,10 +5,11 @@ import { indexState } from "../lib/codegraph-lease.ts";
 /**
  * The persistent-memory reads the AGENTS.md Memory ordering rule gates: no read may interleave
  * a graph execution - one in flight, or listed in the read's own turn's batch - and in a prompt
- * that has searched the workspace the graph comes first. The gate itself makes that order hold:
- * a read that arrives before any query or explore of the prompt credited it is admitted only
- * after the gate consults codegraph once (an index refresh and a minimal explore), so a read is
- * never refused for a missing credit, and the consult is never repeated within the prompt.
+ * that searches the workspace the graph comes first. The gate itself makes that order hold: the
+ * prompt's first workspace search is admitted only after the gate consults codegraph once (an
+ * index refresh and a minimal explore), and so is a memory read that arrives before any search
+ * or query credited the prompt - so neither a search nor a read is ever refused for a missing
+ * credit, and the consult is never repeated within the prompt.
  */
 const MEMORY_READ_TOOLS = new Set(["mem_context", "mem_search", "mem_get_observation"]);
 
@@ -1003,25 +1004,37 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 
 	// The gate itself: in a workspace the gate applies to, a persistent-memory read is refused
 	// only beside a graph execution - one in flight, or listed in the read's own turn's batch.
-	// A read in a prompt that searched and holds no credit yet is admitted after the gate's own
-	// consult, which credits the prompt from then on: the handler answers with the consult's
-	// promise, so Pi admits the read only once it settled - whatever it answered, exactly as a
-	// failed or unavailable query would have. Every guard failure (throwing payload, malformed
-	// toolName, missing workspace) allows the call rather than breaking it.
+	// The prompt's first workspace search, and a read in a prompt that searched and holds no
+	// credit yet, are admitted after the gate's own consult, which credits the prompt from then
+	// on: the handler answers with the consult's promise, so Pi admits the call only once it
+	// settled - whatever it answered, exactly as a failed or unavailable query would have. A
+	// search beside a graph execution in flight runs at once, and is never blocked. Every guard
+	// failure (throwing payload, malformed toolName, missing workspace) allows the call rather
+	// than breaking it.
 	pi.on?.("tool_call", (event, ctx) => {
 		try {
 			const toolName = (event as { toolName?: unknown } | undefined | null)?.toolName;
 			const cwd = (ctx as { cwd?: unknown } | undefined | null)?.cwd;
-			if (typeof toolName !== "string" || !MEMORY_READ_TOOLS.has(toolName) || !gateApplies(cwd)) return undefined;
-			if (activeGraphExecutions.size > 0 || batchMixesMemoryWithGraph) return { block: true, reason: BLOCK_REASON };
-			if (credited || !(batchMixesMemoryWithSearch || searchActivity)) return undefined;
+			if (typeof toolName !== "string" || !gateApplies(cwd)) return undefined;
 			// Auto-credit: the prompt is credited from here on, before the consult settles, so a
-			// sibling read of the same batch consults nothing more and nothing waits twice.
-			credited = true;
-			return Promise.resolve(creditConsult(typeof cwd === "string" ? cwd : "", ctx)).then(
-				() => undefined,
-				() => undefined,
-			);
+			// sibling call of the same batch consults nothing more and nothing waits twice.
+			const autoCredit = (): Promise<undefined> => {
+				credited = true;
+				return Promise.resolve(creditConsult(typeof cwd === "string" ? cwd : "", ctx)).then(
+					() => undefined,
+					() => undefined,
+				);
+			};
+			if (MEMORY_READ_TOOLS.has(toolName)) {
+				if (activeGraphExecutions.size > 0 || batchMixesMemoryWithGraph) return { block: true, reason: BLOCK_REASON };
+				if (credited || !(batchMixesMemoryWithSearch || searchActivity)) return undefined;
+				return autoCredit();
+			}
+			// Codegraph first for searches too: the prompt's first workspace search runs only after
+			// the gate's consult, so the graph is consulted before anything else the prompt does.
+			const input = (event as { input?: unknown } | undefined | null)?.input ?? (event as { args?: unknown } | undefined | null)?.args;
+			if (!credited && activeGraphExecutions.size === 0 && isWorkspaceSearchCall(toolName, input)) return autoCredit();
+			return undefined;
 		} catch {
 			return undefined;
 		}

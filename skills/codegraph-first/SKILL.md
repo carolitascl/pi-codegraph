@@ -14,7 +14,7 @@ The `codegraph` extension enforces the rules below at run time; this skill expla
 ## Search with codegraph first
 
 - Call the `codegraph` tool before the first search of a prompt: `query` for symbols, `explore` for source plus call paths.
-- Searches are never blocked: `grep`, `find` and `ls` calls and bash commands that run rg, grep, fd, find, ag or ack run as issued. A search only makes the memory gate below consult codegraph itself before the prompt's first memory read.
+- Searches are never blocked: `grep`, `find` and `ls` calls and bash commands that run rg, grep, fd, find, ag or ack run as issued. The prompt's first search runs only after the gate consulted codegraph itself (the index refresh the first query of a prompt runs, then a minimal explore through the daemon, silently and fail-open), so codegraph always comes first.
 - The gate applies only in a workspace that has `.codegraph/codegraph.db`. Without an index nothing is blocked.
 - For the MCP server, call `mcp__codegraph__codegraph_explore` with `maxFiles` at most 4: a direct call is not clamped, and larger results exceed Pi's 20 KB MCP limit. For a wider explore, call it from a codemode script.
 
