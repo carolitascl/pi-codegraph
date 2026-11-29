@@ -1754,6 +1754,68 @@ test("the first search of a prompt with no live daemon still pays exactly one sy
 	assert.equal((first.details as { syncTriggered?: boolean }).syncTriggered, true, "the refresh covered the search");
 });
 
+test("the first search of a prompt beside a registered daemon whose pid is dead still pays exactly one sync spawn", async (t) => {
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	// A registry record for this project whose process no longer exists: the record's pid is
+	// dead, so the freshness credit answers not-alive and the refresh runs exactly as before.
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-deadpid-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const registryDir = join(home, ".codegraph", "daemons");
+	mkdirSync(registryDir, { recursive: true });
+	const deadPid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid;
+	assert.ok(deadPid !== undefined);
+	assert.throws(() => process.kill(deadPid, 0), "the fixture pid is dead");
+	writeFileSync(join(registryDir, "record.json"), JSON.stringify({ root: cwd, socketPath: nativeSocketPath(home), startedAt: 1, pid: deadPid }));
+	t.after(() => resetDaemonRegistryMemo());
+	resetDaemonRegistryMemo();
+	let syncRuns = 0;
+	const syncRun = async (): Promise<boolean> => {
+		syncRuns += 1;
+		return true;
+	};
+	const tool = createCodeGraphTool(async () => ({ stdout: "cli answer", stderr: "" }), { registryDir, daemonExplore: daemonOk, rewarm: noRewarm, syncRun });
+	const ctx = { cwd } as ExtensionContext;
+
+	const first = await tool.execute("test", { operation: "query", query: "one" }, undefined, undefined, ctx);
+	assert.equal(syncRuns, 1, "a dead pid answers no freshness credit: exactly one sync spawn");
+	assert.equal((first.details as { syncTriggered?: boolean }).syncTriggered, true, "the refresh covered the search");
+});
+
+test("consultCodegraphForMemoryGate: beside a live, serving daemon the consult's refresh is the daemon's, and the explore still runs", async (t) => {
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-gatedaemon-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const registryDir = join(home, ".codegraph", "daemons");
+	mkdirSync(registryDir, { recursive: true });
+	const socketPath = nativeSocketPath(home);
+	const server = fakeDaemonServer();
+	await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+	t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	writeFileSync(join(registryDir, "record.json"), JSON.stringify({ root: cwd, socketPath, startedAt: 1, pid: process.pid }));
+	t.after(() => resetDaemonRegistryMemo());
+	resetDaemonRegistryMemo();
+	let refreshes = 0;
+	let explores = 0;
+	const explore: DaemonExplore = async () => {
+		explores += 1;
+		return { status: "ok", text: "daemon answer" };
+	};
+	await consultCodegraphForMemoryGate(cwd, { cwd } as ExtensionContext, {
+		registryDir,
+		run: async () => {
+			refreshes += 1;
+			return true;
+		},
+		explore,
+	});
+	assert.equal(refreshes, 0, "the live daemon's answered probe pays the consult's freshness: no refresh spawn");
+	assert.equal(explores, 1, "the minimal explore still runs");
+});
+
 testOnEveryPlatform("an index replaced inside the freshness window is refreshed again, not served by the old generation", async (t, platform) => {
 	withoutChildEnv(t);
 	withPlatform(t, platform);

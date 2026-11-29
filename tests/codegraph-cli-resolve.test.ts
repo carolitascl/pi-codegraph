@@ -582,6 +582,15 @@ test("resolveCodegraphShimState: on darwin a pnpm cmd-shim that cannot be proven
 	clearCodegraphResolveCache();
 });
 
+test("resolveCodegraphShimState: on darwin a pnpm cmd-shim whose marker names an existing non-layout file is a miss", () => {
+	clearCodegraphResolveCache();
+	const other = "/fixture/pnpm-global/v11/77/node_modules/@other/codegraph.js";
+	const { io, probes } = fakeWorld({ platform: "darwin", path: PNPM_BIN, files: [...pnpmFiles(pnpmShimText(other)), [other, "cli"]] });
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" }, "a marker target outside the package layout keeps the launcher spawn");
+	assert.deepEqual(probes.realpaths, [PNPM_BIN + "/codegraph", other], "the target resolves and is rejected by the layout check, not by an unresolvable path");
+	clearCodegraphResolveCache();
+});
+
 test("resolveCodegraphShimState: on darwin a missing piece of the platform bundle is a miss", () => {
 	const cases: Array<[string, Array<[string, string | null]>]> = [
 		["the bundle's node is absent", [[MAC_SHIM, "shim"], [MAC_SCRIPT, "cli"]]],

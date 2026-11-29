@@ -1522,7 +1522,7 @@ export function armStartupDaemonSkipForTest(workspace: string): () => void {
 let warmNoticeSay: ((text: string, level: "info" | "warning") => void) | undefined;
 
 /**
- * How long a settled pre-query freshness signal — a successful sync, or on win32 a live daemon's
+ * How long a settled pre-query freshness signal — a successful sync, or a live daemon's
  * answered health probe — keeps a root fresh on every platform: consecutive searches inside this
  * window run no `sync -q` of their own — each one is a full CLI startup (×5 on a Windows network
  * share) (S11).
@@ -1531,7 +1531,7 @@ export const SYNC_FRESH_WINDOW_MS = 60_000;
 
 /**
  * The canonical roots (resolveWorkspaceCwd already realpath'ed them) whose last pre-query
- * freshness signal settled — a sync that ran without failure, or on win32 (S4) a live daemon's
+ * freshness signal settled — a sync that ran without failure, or (S4) a live daemon's
  * answered health probe — and when, bound to the generation of the index that signal served,
  * the `.codegraph` directory's filesystem identity: a sync writes inside that directory, but a
  * rebuild replaces it wholesale, and freshness paid against one generation must never serve a
@@ -1700,7 +1700,7 @@ export const START_NOTICE_DELAY_MS = 250;
  * Awaits the index refresh for `cwd` and returns whether one covered this search: a subagent
  * child, an unindexed workspace or a root still fresh inside the window never refreshes, and
  * every other search waits for its refresh to settle — a call that arrives while one is in
- * flight awaits that same job — so the query reads fresh data. On win32, a freshness miss beside
+ * flight awaits that same job — so the query reads fresh data. A freshness miss beside
  * a live, serving daemon refreshes nothing: the daemon's watcher keeps the index fresh by
  * itself, its answered health probe opens the freshness window, and the search proceeds straight
  * to the query.
@@ -1798,15 +1798,16 @@ const MEMORY_GATE_CONSULT_TIMEOUT_MS = 5_000;
 
 /**
  * The codegraph-first gate's own consult before a persistent-memory read: the index refresh the
- * first query of a prompt runs (awaitSearchSync: nothing without an index or inside the
- * freshness window, a join of a refresh already in flight), then one minimal explore through the
+ * first query of a prompt runs (awaitSearchSync: nothing without an index, inside the freshness
+ * window, or beside a live, serving daemon whose answered health probe pays it; a join of a
+ * refresh already in flight), then one minimal explore through the
  * daemon, bounded. Silent: the model never asked for this call, so no notice reaches the UI.
  * Never throws: the gate credits the prompt and admits the read whatever happens here, exactly
  * as a failed or unavailable query or explore would.
  */
-export async function consultCodegraphForMemoryGate(cwd: string, ctx: ExtensionContext, opts?: { run?: SearchSyncInput["run"]; explore?: DaemonExplore; timeoutMs?: number }): Promise<void> {
+export async function consultCodegraphForMemoryGate(cwd: string, ctx: ExtensionContext, opts?: { run?: SearchSyncInput["run"]; explore?: DaemonExplore; timeoutMs?: number; registryDir?: string }): Promise<void> {
 	try {
-		await awaitSearchSync(cwd, ctx, opts?.run ?? runCodegraph, { silent: true });
+		await awaitSearchSync(cwd, ctx, opts?.run ?? runCodegraph, { silent: true, ...(opts?.registryDir !== undefined ? { registryDir: opts.registryDir } : {}) });
 		await (opts?.explore ?? queryViaDaemon)(cwd, { operation: "explore", query: "codegraph" }, opts?.timeoutMs ?? MEMORY_GATE_CONSULT_TIMEOUT_MS);
 	} catch {
 		/* fail-open: the read is admitted and the prompt credited regardless */
