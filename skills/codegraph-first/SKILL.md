@@ -26,7 +26,7 @@ The `codegraph` extension enforces the rules below at run time; this skill expla
 
 ## The index is maintained for you
 
-- The first `query` or `explore` of a prompt syncs the index first; later searches inside a short freshness window reuse the synced index. A failed refresh is announced and the query then reads the previous index; a refresh skipped because another session holds the lease reports nothing. The extension never runs `codegraph unlock`.
+- The first `query` or `explore` of a prompt syncs the index first — or, beside a live, serving daemon, credits its auto-syncing watcher instead of spawning a sync; later searches inside a short freshness window reuse the synced index. A failed refresh is announced and the query then reads the previous index; a refresh skipped because another session holds the lease reports nothing. The extension never runs `codegraph unlock`.
 - A symlinked `.codegraph` is another checkout's index: the tool refuses it, and the automatic refresh never writes into it.
 - The `codegraph` tool has no `init` operation. When `.codegraph/codegraph.db` is absent and the workspace is a project root (a `.git` directory plus a marker file such as `package.json`, `go.mod` or `Cargo.toml`), the first `query` or `explore` creates the index; anywhere else the search runs without one.
 - Init is allowed only when `.codegraph/codegraph.db` does not exist. Never run `codegraph index` or `codegraph init` from bash while an index exists: a rebuild kills the shared daemon, and the call is blocked. `GENTLE_CODEGRAPH_ALLOW_INDEX=1` is the explicit override.
