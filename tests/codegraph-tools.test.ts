@@ -2790,6 +2790,102 @@ test("Windows shim helpers skip stale PATH shims before resolving the npm script
 	assert.equal(findCodeGraphNodeScriptOnPath(), scriptTarget);
 });
 
+/** A backslash without a backslash literal: keeps the network-entry fixtures transport-safe. */
+const NETWORK_BS = String.fromCharCode(92);
+
+/** The UNC spelling of a local directory: the device-less prefix Windows resolves with no share
+ * behind it, so a fixture behind it is genuinely reachable through a network-prefixed PATH entry
+ * while no network is touched — the skip is under test, not the dead-share stall itself. */
+function uncSpelling(dir: string): string {
+	return NETWORK_BS + NETWORK_BS + "?" + NETWORK_BS + dir;
+}
+
+/** The PATH a spawn handed its child, whichever spelling the environment carries. */
+function pathOfEnv(env: NodeJS.ProcessEnv | undefined): string | undefined {
+	return env?.Path ?? env?.PATH;
+}
+
+/** Three fixture directories for the network-entry tests: a native executable, an npm shim package
+ * answering "network", and a later local package echoing its argv. */
+function networkSkipFixtures(t: test.TestContext): { nativeDir: string; shimDir: string; shimScript: string; localDir: string; localScript: string } {
+	const nativeDir = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-unc-native-bin-")));
+	const shimDir = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-unc-shim-bin-")));
+	const localDir = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-unc-local-bin-")));
+	for (const dir of [nativeDir, shimDir, localDir]) t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(join(nativeDir, "codegraph.exe"), "native-binary-placeholder");
+	const shimScript = writeCodeGraphPackage(shimDir, "process.stdout.write('network entry answered');");
+	const localScript = writeCodeGraphPackage(localDir, "process.stdout.write(JSON.stringify(process.argv.slice(2)));");
+	return { nativeDir, shimDir, shimScript, localDir, localScript };
+}
+
+test("win32: a network PATH entry is never scanned — the native executable, shim and package behind it lose to a later local entry", async (t) => {
+	withoutChildEnv(t);
+	const { nativeDir, shimDir, localDir, localScript } = networkSkipFixtures(t);
+	// The network entries come first: without the skip the native executable preempts everything and
+	// the shim's package answers the scan — a different binary than a machine whose share is
+	// reachable would ever run from the later local entry.
+	withWindowsPath(t, [uncSpelling(nativeDir), uncSpelling(shimDir), localDir].join(";"));
+	withPlatform(t, "win32");
+	assert.equal(findCodeGraphNodeScriptOnPath(), localScript, "the package scan steps over both network entries and finds the local package");
+
+	const cwd = workspace(t);
+	clearCodegraphResolveCache();
+	t.after(() => clearCodegraphResolveCache());
+	const restore = armCodegraphEntryResolverForTest(() => ({ status: "miss" }));
+	t.after(restore);
+	const attempts: Array<{ file: string; args: readonly string[]; env: NodeJS.ProcessEnv | undefined }> = [];
+	const restoreExec = armCodegraphExecForTest((async (file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+		attempts.push({ file, args, env: options.env });
+		return { stdout: "answered", stderr: "" };
+	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
+	t.after(restoreExec);
+
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
+		"test",
+		symbolQuery,
+		undefined,
+		undefined,
+		{ cwd } as ExtensionContext,
+	);
+	assert.equal(result.content[0].text, "answered");
+	assert.deepEqual(attempts.map((attempt) => [attempt.file, attempt.args[0]]), [[process.execPath, localScript]], "the native executable behind the network entry never preempts and the network package never serves: the local package script runs through the current executable");
+	assert.deepEqual(
+		(pathOfEnv(attempts[0]?.env) ?? "").split(";"),
+		(process.env.Path ?? "").split(";").filter((entry) => !entry.startsWith(NETWORK_BS + NETWORK_BS)),
+		"the run hands its child the PATH minus its network entries — nothing else drops, the order stays — so no bare-name lookup of the child can reach the share",
+	);
+});
+
+test("win32: the same fixtures behind local PATH entries still win by PATH order — the skip touches network spellings only", async (t) => {
+	withoutChildEnv(t);
+	const { nativeDir, shimDir, shimScript, localDir } = networkSkipFixtures(t);
+	withWindowsPath(t, [nativeDir, shimDir, localDir].join(";"));
+	withPlatform(t, "win32");
+	assert.equal(findCodeGraphNodeScriptOnPath(), shimScript, "the earlier local shim's package is found exactly as before");
+
+	const cwd = workspace(t);
+	clearCodegraphResolveCache();
+	t.after(() => clearCodegraphResolveCache());
+	const restore = armCodegraphEntryResolverForTest(() => ({ status: "miss" }));
+	t.after(restore);
+	const attempts: string[] = [];
+	const restoreExec = armCodegraphExecForTest((async (file: string) => {
+		attempts.push(file);
+		return { stdout: "answered", stderr: "" };
+	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
+	t.after(restoreExec);
+
+	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
+		"test",
+		symbolQuery,
+		undefined,
+		undefined,
+		{ cwd } as ExtensionContext,
+	);
+	assert.equal(result.content[0].text, "answered");
+	assert.deepEqual(attempts, [join(nativeDir, "codegraph.exe")], "the earlier local native executable preempts the local shim exactly as before");
+});
+
 test("Windows shim helpers resolve quoted PATH entries in order without stripping unmatched quotes", (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-quoted-bin-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -3581,12 +3677,58 @@ test("a hung daemon also falls back to the CLI", async (t) => {
 	assert.equal(runnerCalls, 1);
 });
 
-test("a failed daemon chain skips the daemon for the rest of the turn", async (t) => {
+testOnEveryPlatform("a wedged daemon's first-attempt timeout skips the warm-up and the second attempt, and still records the bypass", async (t, platform) => {
+	withoutChildEnv(t);
+	withPlatform(t, platform);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	let daemonCalls = 0;
+	let warmCalls = 0;
+	let runnerCalls = 0;
+	// The daemon accepted the socket and stayed silent through the hello timeout: wedged. It is
+	// alive, so a warm-up's health probe would only pay that timeout again and revive nothing.
+	const tool = createCodeGraphTool(async () => {
+		runnerCalls += 1;
+		return { stdout: "cli answer", stderr: "" };
+	}, {
+		daemonExplore: async () => {
+			daemonCalls += 1;
+			return { status: "timeout" };
+		},
+		rewarm: noRewarm,
+		warm: async () => {
+			warmCalls += 1;
+			return true;
+		},
+		syncRun: syncNothing,
+	});
+	const ctx = { cwd } as ExtensionContext;
+
+	const first = await tool.execute("test", { operation: "query", query: "q1" }, undefined, undefined, ctx);
+	assert.deepEqual(first.content, [{ type: "text", text: "cli answer" }]);
+	assert.equal((first.details as { viaDaemon?: boolean }).viaDaemon, false);
+	assert.equal(daemonCalls, 1, "a wedged first attempt is the verdict: no second attempt");
+	assert.equal(warmCalls, 0, "a wedged daemon is never warmed on the query path");
+	assert.equal(runnerCalls, 1, "the CLI fallback answers");
+
+	// The failed first attempt alone records the bypass: the next search of the prompt runs no
+	// daemon attempt at all.
+	const second = await tool.execute("test", { operation: "query", query: "q2" }, undefined, undefined, ctx);
+	assert.deepEqual(second.content, [{ type: "text", text: "cli answer" }]);
+	assert.equal((second.details as { viaDaemon?: boolean }).viaDaemon, false);
+	assert.equal(daemonCalls, 1, "the recorded bypass skips the daemon attempt entirely");
+	assert.equal(warmCalls, 0);
+	assert.equal(runnerCalls, 2);
+});
+
+test("a dead daemon's failed chain (attempt, warm, attempt) bypasses the daemon across prompt boundaries", async (t) => {
 	withoutChildEnv(t);
 	withPlatform(t, "linux");
 	const cwd = workspace(t);
 	let daemonCalls = 0;
 	let runnerCalls = 0;
+	// "unavailable" — nothing answered, the daemon is dead — is the failure that still warms and
+	// retries: a wedged first attempt ("timeout") skips that chain (the test above).
 	const tool = createCodeGraphTool(
 		async () => {
 			runnerCalls += 1;
@@ -3595,7 +3737,7 @@ test("a failed daemon chain skips the daemon for the rest of the turn", async (t
 		{
 			daemonExplore: async () => {
 				daemonCalls += 1;
-				return { status: "timeout" };
+				return { status: "unavailable" };
 			},
 			rewarm: noRewarm,
 			warm: async () => true,
@@ -3618,13 +3760,59 @@ test("a failed daemon chain skips the daemon for the rest of the turn", async (t
 	assert.equal(daemonCalls, 2, "the failed chain is not repeated this turn");
 	assert.equal(runnerCalls, 2);
 
-	// q3, a new user prompt: clearSearchWindow (what before_agent_start fires) re-asks the daemon once more.
+	// q3, a new user prompt: clearSearchWindow (what before_agent_start fires) keeps the unexpired
+	// bypass — it expires on its own DAEMON_SKIP_MS clock, not per prompt — so the CLI still answers
+	// directly instead of re-paying attempt, warm, attempt on every prompt.
 	clearSearchWindow();
 	const third = await tool.execute("test", { operation: "query", query: "q3" }, undefined, undefined, ctx);
 	assert.deepEqual(third.content, [{ type: "text", text: "cli answer" }]);
 	assert.equal((third.details as { viaDaemon?: boolean }).viaDaemon, false);
-	assert.equal(daemonCalls, 4, "a fresh turn runs one full chain again");
+	assert.equal(daemonCalls, 2, "the unexpired bypass survives the prompt boundary: no daemon attempt");
 	assert.equal(runnerCalls, 3);
+});
+
+test("clearSearchWindow keeps an unexpired daemon bypass and drops an expired one, while still ending the sync freshness", async (t) => {
+	withoutChildEnv(t);
+	withPlatform(t, "linux");
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	// The bypass's own clock is driven by hand: a prompt boundary lands inside its lifetime, then
+	// past its deadline, without a real DAEMON_SKIP_MS wait.
+	let now = Date.now();
+	const realNow = Date.now;
+	Date.now = () => now;
+	t.after(() => {
+		Date.now = realNow;
+	});
+	let daemonCalls = 0;
+	const tool = createCodeGraphTool(async () => ({ stdout: "cli answer", stderr: "" }), {
+		daemonExplore: async () => {
+			daemonCalls += 1;
+			return { status: "unavailable" };
+		},
+		rewarm: noRewarm,
+		warm: async () => true,
+		syncRun: syncNothing,
+	});
+	const ctx = { cwd } as ExtensionContext;
+
+	// A dead daemon's failed chain records the bypass; the prompt's first search syncs.
+	const first = await tool.execute("test", { operation: "query", query: "first" }, undefined, undefined, ctx);
+	assert.equal(daemonCalls, 2, "one full chain: attempt, warm, attempt");
+	assert.equal((first.details as { syncTriggered?: boolean }).syncTriggered, true, "the first search of the prompt syncs");
+
+	// A prompt boundary inside the bypass's lifetime: the daemon stays bypassed, but the sync
+	// freshness still ends with the prompt.
+	clearSearchWindow();
+	const second = await tool.execute("test", { operation: "query", query: "second" }, undefined, undefined, ctx);
+	assert.equal(daemonCalls, 2, "an unexpired bypass survives clearSearchWindow: no daemon attempt");
+	assert.equal((second.details as { syncTriggered?: boolean }).syncTriggered, true, "syncFreshAt is still cleared at the prompt boundary");
+
+	// Past the deadline, the boundary drops the bypass: the next search asks the daemon again.
+	now += DAEMON_SKIP_MS + 1;
+	clearSearchWindow();
+	const third = await tool.execute("test", { operation: "query", query: "third" }, undefined, undefined, ctx);
+	assert.equal(daemonCalls, 4, "an expired bypass is dropped: the daemon chain runs again");
 });
 
 test("a startup wedge verdict survives the first prompt boundary until its own expiry", async (t) => {
@@ -3890,7 +4078,9 @@ test("win32: a fast warm failure still skips the second daemon attempt and answe
 	}, {
 		daemonExplore: async () => {
 			daemonCalls += 1;
-			return { status: "timeout" };
+			// A dead daemon: the failure that still enters the backgrounded-warm branch — a wedged
+			// first attempt ("timeout") no longer warms on the query path.
+			return { status: "unavailable" };
 		},
 		rewarm: noRewarm,
 		warm: async () => {

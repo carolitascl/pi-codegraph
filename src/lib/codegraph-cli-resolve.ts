@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
+import { isNetworkPathEntry } from "./win32-network-path.ts";
 
 /** A backslash without a backslash literal, so this file never mangles in tool transport. */
 const BS = String.fromCharCode(92);
@@ -248,6 +249,10 @@ function resolveCodegraphEntryWith(io: ResolveCodegraphIo): CodegraphShimResolut
 	if (platform !== "win32") return { status: "miss" };
 	const entries = (io.pathEnv() ?? "").split(";");
 	for (const entry of entries) {
+		// A network entry is stepped over before anything touches the filesystem: one existence probe
+		// on a dead share costs many seconds, and cmd.exe would wait on the very same share for its
+		// own lookup (R4-02). win32 only: this loop never runs on another platform.
+		if (isNetworkPathEntry(entry)) continue;
 		const dir = stripPathEntry(entry);
 		if (dir.length === 0) continue;
 		// An unreachable UNC entry at the front of PATH blocks the process's first

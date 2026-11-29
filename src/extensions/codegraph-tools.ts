@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -11,6 +11,7 @@ import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, planIndexAction, prepa
 import { ensureAgentToolsInAgentHomes, type AgentToolsIo } from "../lib/codegraph-agent-tools.ts";
 import { ensureDirectExposureInAgentHomes } from "../lib/codegraph-mcp-exposure.ts";
 import type { CodegraphUpdateCheck, InstallOutcome } from "../lib/codegraph-update.ts";
+import { isNetworkPathEntry, pathEnvWithoutNetworkEntries } from "../lib/win32-network-path.ts";
 
 const CODEGRAPH_OPERATION = {
 	QUERY: "query",
@@ -199,12 +200,12 @@ function gitFailureDetail(error: unknown): string {
 /** One git interrogation: fixed arguments for one cwd, returning trimmed stdout. */
 export type GitRun = (args: readonly string[], cwd: string) => string;
 
-const defaultGitRun: GitRun = (args, cwd) => execFileSync("git", [...args], {
-	cwd,
-	encoding: "utf8",
-	stdio: ["ignore", "pipe", "pipe"],
-	windowsHide: true,
-}).trim();
+const defaultGitRun: GitRun = (args, cwd) => execFileSync("git", [...args], defaultGitRunOptions(cwd)).trim();
+/** The options of every default git interrogation, in one place a test can read. No network PATH entry reaches the child (R4-02): Windows resolves a bare name against a
+ * dead share at process creation, where no in-process guard can help. */
+export function defaultGitRunOptions(cwd: string): Omit<ExecFileSyncOptions, "encoding"> & { encoding: "utf8" } {
+	return { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: pathEnvWithoutNetworkEntries() };
+}
 
 /** HOME and TMP, resolved lazily on the first workspace check and cached for the process: the
  * guard's comparisons never change while it runs. Resolution lives here, never at module
@@ -1134,10 +1135,13 @@ function isEnoent(error: unknown): boolean {
 }
 
 /** The directories of the Windows PATH in order, quoted entries unquoted the way the PATH
- * scans here read them. */
+ * scans here read them. A network entry yields nothing: one existence probe on a dead share
+ * costs many seconds, so every scan below steps over it and both index walkers keep counting
+ * the same directories (R4-02). */
 function* windowsPathDirectories(): Generator<string> {
 	const pathEnv = process.env.Path ?? process.env.PATH ?? "";
 	for (const entry of pathEnv.split(";")) {
+		if (isNetworkPathEntry(entry)) continue;
 		const dir = entry.length >= 2 && entry.startsWith('"') && entry.endsWith('"')
 			? entry.slice(1, -1)
 			: entry;
@@ -1350,6 +1354,11 @@ const runCodeGraphCommand: CodeGraphRunner = async (args, options) => {
 		signal: options.signal,
 		maxBuffer: options.maxBuffer,
 		windowsHide: true,
+		// No network PATH entry reaches a child on win32 (R4-02): Windows resolves a bare name against
+		// a dead share at process creation, where no in-process guard can help, and every exec below
+		// inherits these options — the shim's cmd.exe, the bare codegraph, a node searching its own
+		// PATH. darwin and POSIX keep handing their children no environment, exactly as before.
+		...(process.platform === "win32" ? { env: pathEnvWithoutNetworkEntries() } : {}),
 	};
 	// The armed test seam replaces the spawn entirely (and never reports a pid — a fake spawns
 	// nothing); the real path runs through the observing wrapper so a lock holding the run can
@@ -1463,16 +1472,16 @@ async function queryViaDaemon(cwd: string, parameters: CodeGraphToolParameters, 
 	}
 }
 
-/** The cwds whose daemon was wedged this prompt (the post-warm attempt timed out): the CLI answers directly until the next prompt. */
+/** The cwds whose daemon could not serve — wedged (a timed-out attempt) or refusing (unavailable): the CLI answers directly until the entry's own DAEMON_SKIP_MS expiry, across prompt boundaries. */
 const daemonSkipUntil = new Map<string, number>();
 
-/** How long a wedged daemon is bypassed after its post-warm attempt times out. */
+/** How long a daemon that could not serve is bypassed after an attempt timed out or the failed chain ended "unavailable". */
 export const DAEMON_SKIP_MS = 60_000;
 
-/** The bypass entries a session START recorded from its own health verdict: unlike the
- * prompt-scoped failures the query path records, these survive the first
- * before_agent_start — the user was told queries use the CLI fallback — and expire on
- * their own DAEMON_SKIP_MS clock. */
+/** The bypass entries a session START recorded from its own health verdict — the user was told
+ * queries use the CLI fallback. Redundant: every unexpired daemonSkipUntil entry now survives
+ * prompt boundaries until its own DAEMON_SKIP_MS expiry, however it was recorded; the set stays
+ * as the startup marker. */
 const startupDaemonSkip = new Set<string>();
 
 /** The map key a daemon bypass is recorded and read under: the same canonical spelling
@@ -1488,7 +1497,7 @@ function daemonSkipKey(workspace: string): string {
 }
 
 /** Records a wedged daemon the session start itself detected: keyed canonically and
- * marked startup-owned so the first prompt boundary keeps it until its own expiry. */
+ * marked startup-owned; like every unexpired entry it survives prompt boundaries until its own expiry. */
 function recordStartupDaemonSkip(workspace: string): void {
 	const key = daemonSkipKey(workspace);
 	daemonSkipUntil.set(key, Date.now() + DAEMON_SKIP_MS);
@@ -1550,7 +1559,7 @@ function indexGeneration(cwd: string): string | undefined {
  */
 const searchSyncOutcome = new Map<string, Promise<void>>();
 
-/** A new user prompt starts a new search window: git, the local exclusion, the daemon, and the sync freshness are re-asked once. On every platform a settled freshness signal — a sync, or on win32 a live daemon's answered health probe — keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
+/** A new user prompt starts a new search window: git, the local exclusion, and the sync freshness are re-asked once, while an unexpired daemon bypass is kept until its own DAEMON_SKIP_MS expiry. On every platform a settled sync keeps the root fresh for SYNC_FRESH_WINDOW_MS or until the next prompt boundary, whichever comes first (S11). */
 export function clearSearchWindow(): void {
 	workspaceVerified.clear();
 	excludeApplied.clear();
@@ -1558,12 +1567,12 @@ export function clearSearchWindow(): void {
 	// The first search of every user prompt refreshes, even inside the time window: the next
 	// prompt's request is never served by the previous prompt's freshness.
 	syncFreshAt.clear();
-	// A new prompt resets only the prompt-scoped query failures: a wedge the session START
-	// detected keeps its bypass until the verdict's own 60-second expiry, so the first
-	// search still honors the "queries use the CLI fallback for now" the user was told.
+	// The daemon bypass outlives the prompt: every unexpired entry survives until its own
+	// DAEMON_SKIP_MS expiry (S2), so a daemon that could not serve is not re-paid
+	// attempt+warm+attempt on every prompt; only entries whose deadline passed are dropped.
 	const now = Date.now();
 	for (const [cwd, until] of daemonSkipUntil) {
-		if (startupDaemonSkip.has(cwd) && until > now) continue;
+		if (until > now) continue;
 		daemonSkipUntil.delete(cwd);
 		startupDaemonSkip.delete(cwd);
 	}
@@ -2008,7 +2017,13 @@ export function createCodeGraphTool(
 				// A retry stage is entered only while the caller still wants the answer: Node emits
 				// abort once, so a listener registered on an already-aborted signal never fires, and the
 				// warm-up could otherwise consume its whole budget after the cancellation.
-				if (viaDaemon?.status !== "ok" && !signal?.aborted) {
+				// A wedged daemon — the socket accepted, then silent through the hello timeout — gets no
+				// retry stage: it is alive, so the warm-up's health probe pays that timeout again and revives
+				// nothing (it kills and respawns nothing), and the second attempt would pay it a third time.
+				// The verdict stands: the recording block below sets the bypass and the CLI answers (S2). A
+				// daemon that answered nothing ("unavailable") is the one failure still warmed and asked
+				// again; every other verdict keeps the same chain.
+				if (viaDaemon?.status !== "ok" && viaDaemon?.status !== "timeout" && !signal?.aborted) {
 					// The retry policy — awaited raced warm or backgrounded warm — is injected separately
 					// from the platform so tests can pin it without changing what daemon discovery reads.
 					const awaitedWarm = awaitedRetryWarm ?? process.platform !== "win32";
@@ -2037,17 +2052,18 @@ export function createCodeGraphTool(
 					}
 				}
 				if (viaDaemon?.status === "timeout" || viaDaemon?.status === "unavailable") {
-					// The post-warm attempt still cannot serve — wedged (timeout) or refusing (unavailable,
-					// e.g. no project loaded): the CLI answers until the next turn instead of re-paying
-					// attempt+warm+attempt on every query. A search that started before session start can
-					// publish its failure after the startup wedge was recorded; the startup verdict then
-					// keeps its own deadline and marker instead of being demoted to a prompt-scoped
-					// failure the next prompt boundary would clear — but only while that deadline still
-					// runs: an expired startup entry must not block the fresh bypass this failure earns,
-					// or every later search of the prompt re-runs the attempt chain the bypass skips.
+					// The daemon cannot serve — wedged (timeout: the first attempt's verdict, or the post-warm
+					// attempt's) or refusing (unavailable, e.g. no project loaded): the CLI answers for
+					// DAEMON_SKIP_MS instead of re-paying attempt+warm+attempt on every query, and the entry
+					// survives prompt boundaries until that deadline. A search that started before session start
+					// can publish its failure after the startup wedge was recorded; the startup verdict then
+					// keeps its own deadline and marker instead of being superseded by the older search's
+					// failure — but only while that deadline still runs: an expired startup entry must not
+					// block the fresh bypass this failure earns, or every later search of the prompt re-runs
+					// the attempt chain the bypass skips.
 					if (!(startupDaemonSkip.has(cwd) && (daemonSkipUntil.get(cwd) ?? 0) > Date.now())) {
 						daemonSkipUntil.set(cwd, Date.now() + DAEMON_SKIP_MS);
-						// Fresh query evidence supersedes a startup verdict: this entry is prompt-scoped.
+						// Fresh query evidence supersedes a startup verdict with its own deadline.
 						startupDaemonSkip.delete(cwd);
 					}
 				}
@@ -2160,7 +2176,7 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 	registerCodeGraphTool(pi);
 	// The search-window reset binds to before_agent_start — the user-prompt boundary — not
 	// turn_start, which fires for every assistant response (including each response between
-	// tool calls) and would clear the 60-second daemon bypass mid-prompt. Verified in
+	// tool calls) and would reset the prompt-scoped caches mid-prompt. Verified in
 	// the resolved @earendil-works/pi-coding-agent package: before_agent_start is emitted once
 	// per run start (a submitted prompt, RPC prompt, or sendUserMessage — plus an idle custom
 	// message with triggerTurn), while retries, queued continuations, and compaction inside

@@ -11,6 +11,7 @@ import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphEntry } fr
 import type { CodegraphEntry } from "./codegraph-cli-resolve.ts";
 import { ensureCodegraphInstalled, ensureCodegraphLatest, type CodegraphUpdateCheck, type InstallOutcome } from "./codegraph-update.ts";
 import { windowsTaskkillPath } from "./win32-taskkill.ts";
+import { pathEnvWithoutNetworkEntries } from "./win32-network-path.ts";
 import { acquireInitLock, codegraphWritingIndex, indexState, lockPathFor, readLeaseVerdict, syncLeaseHeldLive, tryAcquireSyncLease, type IndexState } from "./codegraph-lease.ts";
 import { resolveSessionWorktree, type WorktreeIdentity } from "./worktree-identity.ts";
 import { canonicalRoot } from "./codegraph-canonical.ts";
@@ -42,6 +43,9 @@ export type SeedSyncReport = boolean | { ok: boolean; removedEntries: boolean };
 /** A cold daemon on a network share can need over a minute for its first read. */
 export const WARMUP_TIMEOUT_MS = 120_000;
 export const SYNC_TIMEOUT_MS = 120_000;
+
+/** The backoff before the one retry of a sync beside a live daemon. The daemon-live branch already claims the cross-session sync lease, so another session's sync is fenced off and is never what the retry waits out: the only transient left is the daemon's own short lock window (about 150 ms, measured externally), which 300 ms covers with margin. The shared SYNC_TIMEOUT_MS deadline still bounds both attempts and this backoff. */
+export const SYNC_RETRY_DELAY_MS = 300;
 
 /** What a codegraph command reported about itself; the stdout/stderr tails are bounded by the runner. */
 export interface CodegraphCommandInfo {
@@ -84,18 +88,14 @@ export function firstLineOf(error: unknown, max?: number): string {
 }
 
 /**
- * One sync -q beside a live daemon, retried once when it fails: the CLI coexists with the daemon
- * by design and its busy windows close by themselves, so one retry absorbs the transient failure
- * without touching the lease design. The wait between the attempts is the lock-loser shape, not a
- * fixed backoff: a sync that failed beside a live daemon lost a busy window to a concurrent writer
- * — the daemon's own auto-sync or another session's sync, both of them live in
- * `.codegraph/codegraph.lock` while they write — so the retry polls that writer's completion at
- * the lock-loser cadence inside its adoption window and runs the moment it clears (or when the
- * window bounds the wait); a loser that lost to a winner completes in poll ticks, not in a fixed
- * delay. One deadline covers the complete refresh: both attempts and the wait draw on the same
- * SYNC_TIMEOUT_MS budget, so the sequence can never run twice the timeout plus the wait — a first
- * attempt that already spent the budget ends the refresh instead of buying a retry no budget is
- * left for. The sink receives the last attempt outcome.
+ * One sync -q beside a live daemon, retried once after a backoff when it fails: the CLI coexists
+ * with the daemon by design and its busy windows close by themselves, so one retry absorbs the
+ * transient failure without touching the lease design. One deadline covers the complete refresh:
+ * both attempts and the backoff draw on the same SYNC_TIMEOUT_MS budget, so the sequence can never
+ * run twice the timeout plus the backoff — a first attempt that already spent the budget ends the
+ * refresh instead of buying a retry no budget is left for. The sink receives the last attempt outcome.
+ * The one failure never retried is a command that never ran: a spawn failure (a missing binary) settles
+ * with no exit code and would fail the same way again, so no backoff is waited for it either.
  */
 async function runSyncWithRetry(
 	run: CodegraphRun,
@@ -105,17 +105,22 @@ async function runSyncWithRetry(
 	onSpawn?: (pid: number, proxy: boolean) => void,
 ): Promise<boolean> {
 	const deadline = Date.now() + SYNC_TIMEOUT_MS;
-	const attempt = (timeoutMs: number): Promise<boolean> => run(["sync", "-q"], cwd, timeoutMs, onSpawn, sink);
+	// Whether the attempt that just settled reported a command that never ran: a spawn failure settles
+	// with no exit code at all, while every run that started carries one: its status, or null once
+	// it was killed.
+	let neverRan = false;
+	const attempt = (timeoutMs: number): Promise<boolean> => run(["sync", "-q"], cwd, timeoutMs, onSpawn, (info) => {
+		neverRan = info.exitCode === undefined;
+		sink?.(info);
+	});
 	if (await attempt(SYNC_TIMEOUT_MS)) return true;
-	// The lock-loser wait: the busy window a failed sync lost is a live writer in codegraph.lock,
-	// and that writer's completion is the moment the retry can succeed — poll for it at the
-	// lock-loser cadence instead of sleeping a fixed delay. Bounded by the adoption window and by
-	// the one-deadline budget; a writer that is already gone (or never was) retries at once.
-	const waitUntil = Date.now() + LOCK_LOSER_ADOPT_MS;
-	while (Date.now() < waitUntil && deadline - Date.now() > 0 && codegraphWritingIndex(cwd)) {
-		await sleep(LOCK_LOSER_POLL_MS);
-	}
-	// A suspended host can resume past the deadline mid-wait: a retry with a nonpositive
+	// A sync that never ran cannot succeed by waiting: the same spawn fails the same way, so the
+	// first failure stands with neither a backoff nor a retry.
+	if (neverRan) return false;
+	// The backoff is worth waiting only when a usable budget survives it for the retry.
+	if (deadline - Date.now() <= SYNC_RETRY_DELAY_MS) return false;
+	await sleep(SYNC_RETRY_DELAY_MS);
+	// A suspended host can resume past the deadline mid-backoff: a retry with a nonpositive
 	// budget would still start a real child and run its whole timeout cleanup for nothing —
 	// the first failure stands.
 	if (deadline - Date.now() <= 0) return false;
@@ -305,9 +310,10 @@ const realSpawnSeam: SpawnCodegraphSeam = {
  * the launcher's own leading node arguments — the shim's node and the bundle's sh launcher are
  * skipped — in an environment carrying the host pid the shim would have set; an unresolvable
  * launcher keeps that plain argument vector, as on every other POSIX platform. Every path hands the
- * child the environment it is given — the spawning process's own object by default; only the
- * warm-up passes another, with its idle floor added. */
-export function spawnCodegraph(args: readonly string[], stdio: ReadonlyArray<"pipe" | "ignore">, seam: SpawnCodegraphSeam = realSpawnSeam, env: NodeJS.ProcessEnv = process.env): ReturnType<typeof spawn> {
+ * child the environment it is given — the spawning process's own object by default, on win32 without
+ * its network PATH entries, which would stall the child's own bare-name lookup at process creation
+ * (R4-02); only the warm-up passes another, with its idle floor added. */
+export function spawnCodegraph(args: readonly string[], stdio: ReadonlyArray<"pipe" | "ignore">, seam: SpawnCodegraphSeam = realSpawnSeam, env: NodeJS.ProcessEnv = pathEnvWithoutNetworkEntries()): ReturnType<typeof spawn> {
 	if (seam.platform() === "win32") {
 		const entry = seam.resolveEntry();
 		if (entry !== null) {
@@ -347,11 +353,12 @@ export const LOCK_LOSER_POLL_MS = 250;
  * CLI or an MCP host starts keeps the CLI's defaults. */
 export const WARM_UP_DAEMON_IDLE_TIMEOUT_MS = 60_000;
 
-/** The environment of the warm-up spawn: the spawning process's own plus the floor, unless the
- * environment already sets the variable to a non-empty value — then it is that very object, and
- * the user's value rides unchanged. */
-function warmUpDaemonEnv(): NodeJS.ProcessEnv {
-	return process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS ? process.env : { ...process.env, CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: String(WARM_UP_DAEMON_IDLE_TIMEOUT_MS) };
+/** The environment of the warm-up spawn: the spawning process's own without its network PATH
+ * entries (R4-02), plus the floor, unless the environment already sets the variable to a non-empty
+ * value — then the environment rides as it is, and the user's value rides unchanged. */
+export function warmUpDaemonEnv(): NodeJS.ProcessEnv {
+	const env = pathEnvWithoutNetworkEntries();
+	return process.env.CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS ? env : { ...env, CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: String(WARM_UP_DAEMON_IDLE_TIMEOUT_MS) };
 }
 
 /** The warm gate's verdict: ok says the daemon is warm, wedged names the state where the

@@ -182,6 +182,38 @@ test("resolveCodegraphEntry: no codegraph.cmd anywhere on PATH is null", () => {
 	assert.equal(resolveCodegraphEntry(io), null);
 });
 
+/** Pins process.platform for the test's lifetime: the network-entry skip reads it directly. */
+function withProcessPlatform(t: test.TestContext, platform: NodeJS.Platform): void {
+	const previous = process.platform;
+	Object.defineProperty(process, "platform", { configurable: true, value: platform });
+	t.after(() => Object.defineProperty(process, "platform", { configurable: true, value: previous }));
+}
+
+test("resolveCodegraphEntry: a network PATH entry is never probed — a valid shim behind it loses to the first local one", (t) => {
+	withProcessPlatform(t, "win32");
+	clearCodegraphResolveCache();
+	const share = BS + BS + "host" + BS + "share";
+	const { io, probes } = fakeWorld({ path: [share, '"' + share + '"', "//host/share", BIN].join(";"), files: [
+		[[share, "codegraph.cmd"].join(BS), npmCmdShim(SCRIPT_REL, modernTail)],
+		[[share, SCRIPT_REL].join(BS), "cli"],
+		[[BIN, "codegraph.cmd"].join(BS), npmCmdShim(SCRIPT_REL, modernTail)],
+		[NODE_EXE, ""],
+		[SCRIPT, "cli"],
+	] });
+	assert.deepEqual(resolveCodegraphEntry(io), { node: NODE_EXE, script: SCRIPT }, "the scan steps over every network spelling — UNC, quoted UNC, forward-slash UNC — and stops at the first local shim");
+	assert.deepEqual(probes.exists, [[BIN, "codegraph.cmd"].join(BS), [BIN, "codegraph.exe"].join(BS), SCRIPT, NODE_EXE], "no path under a network entry is ever probed: a dead share has nothing to stall");
+});
+
+test("resolveCodegraphEntry: a drive letter — mapped or not — and a relative entry carrying a backslash are still probed", (t) => {
+	withProcessPlatform(t, "win32");
+	clearCodegraphResolveCache();
+	const mapped = ["Z:", "mapped"].join(BS);
+	const relative = ["relative", "bin"].join(BS);
+	const { io, probes } = fakeWorld({ path: [mapped, relative].join(";"), files: [] });
+	assert.equal(resolveCodegraphEntry(io), null);
+	assert.deepEqual(probes.exists, [[mapped, "codegraph.cmd"].join(BS), [relative, "codegraph.cmd"].join(BS)], "only a network spelling is skipped: drive letters and relative entries are probed exactly as before");
+});
+
 test("resolveCodegraphShimState: a proven shim carries its entry", () => {
 	clearCodegraphResolveCache();
 	const { io } = fakeWorld({ path: BIN, files: [

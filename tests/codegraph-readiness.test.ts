@@ -32,6 +32,7 @@ import {
 	setTreeKillSeamForTests,
 	skipsSession,
 	spawnCodegraph,
+	SYNC_RETRY_DELAY_MS,
 	SYNC_TIMEOUT_MS,
 	syncBeforeSearch,
 	warmUpDaemon,
@@ -3462,7 +3463,66 @@ test("prepareReadiness: a sync failing twice beside a live daemon reports daemon
 	assert.deepEqual(events, [{ action: "sync", ok: false, daemonAlive: true, exitCode: 1, stderrTail: "database is locked" }]);
 });
 
-test("prepareReadiness: a wait that outlives the sync budget returns the first failure without a retry", async (t) => {
+test("prepareReadiness: a sync the CLI never ran fails once with no backoff and no retry", async (t) => {
+	const cwd = dir(t, "sync-live-never-ran");
+	writeDb(cwd);
+	const registry = dir(t, "sync-live-never-ran-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const calls: string[] = [];
+	const sleeps: number[] = [];
+	const events: unknown[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		sleep: async (ms) => {
+			sleeps.push(ms);
+		},
+		run: async (args, _cwd, _timeoutMs, _onSpawn, onInfo) => {
+			calls.push(`run:${args.join(" ")}`);
+			// The runner spawn-failure report: the command never started, so it carries no exit code.
+			onInfo?.({ ok: false });
+			return false;
+		},
+		warm: async () => true,
+		onIndexed: (indexed) => {
+			events.push({ ...indexed });
+		},
+	}));
+	assert.equal(result.ok, false, "the spawn failure stands");
+	assert.deepEqual(calls, ["run:sync -q"], "a sync that never ran is not retried: the same spawn would fail the same way");
+	assert.deepEqual(sleeps, [], "no backoff precedes a retry that cannot help");
+	assert.deepEqual(events, [{ action: "sync", ok: false, daemonAlive: true, exitCode: undefined, stderrTail: undefined }], "the failure is reported once with its command info");
+});
+
+test("prepareReadiness: a sync that ran and failed beside a live daemon keeps its single retry", async (t) => {
+	const cwd = dir(t, "sync-live-ran-failed");
+	writeDb(cwd);
+	const registry = dir(t, "sync-live-ran-failed-registry");
+	const socket = join(registry, "live.sock");
+	writeFileSync(socket, "");
+	fakeRegistryRecord(registry, cwd, socket, process.pid);
+	const calls: string[] = [];
+	const sleeps: number[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		registryDir: registry,
+		sleep: async (ms) => {
+			sleeps.push(ms);
+		},
+		run: async (args, _cwd, _timeoutMs, _onSpawn, onInfo) => {
+			calls.push(`run:${args.join(" ")}`);
+			// A run that started always reports its exit code: here the daemon lock window refused the sync.
+			if (args[0] === "sync") onInfo?.({ ok: false, exitCode: 1, stderrTail: "database is locked by another process (PID = daemon)" });
+			return false;
+		},
+		warm: async () => true,
+	}));
+	assert.equal(result.ok, false, "two failed attempts still fail the sync");
+	assert.deepEqual(calls, ["run:sync -q", "run:sync -q"], "a sync the daemon lock refused is retried exactly once");
+	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "the one retry waits exactly one backoff");
+});
+
+test("prepareReadiness: a backoff that outlives the sync budget returns the first failure without a retry", async (t) => {
 	const cwd = dir(t, "sync-backoff-expired");
 	writeDb(cwd);
 	const registry = dir(t, "sync-backoff-registry");
@@ -3600,42 +3660,37 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 	assert.deepEqual(deadFailures, [{ stage: "sync", info: { daemonAlive: false } }], "daemon-less failures report daemonAlive false");
 });
 
-test("syncBeforeSearch: a failed sync beside a live daemon waits out the concurrent writer, not a fixed backoff", async (t) => {
-	const cwd = dir(t, "sync-loser-winner");
-	writeDb(cwd);
-	const registry = dir(t, "sync-loser-winner-registry");
+test("syncBeforeSearch: the retry backoff beside a live daemon is at most 500 ms", async (t) => {
+	const cwd = dir(t, "search-retry-window");
+	const registry = dir(t, "search-retry-window-registry");
 	const socket = join(registry, "live.sock");
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
-	// The winner of two concurrent syncs holds the writer lock; it completes a moment in, the
-	// way a real concurrent session's sync child clears `.codegraph/codegraph.lock` when it
-	// settles. The loser's first attempt already failed against that busy window, which opens
-	// with that failure (the run seam below), never before the call: a writer already live when
-	// the refresh starts is a refresh in progress, which the claim-then-adopt pre-check answers
-	// by running nothing here.
 	const calls: string[] = [];
-	let retriedBesideLiveWriter = false;
-	const started = Date.now();
+	const sleeps: number[] = [];
+	const failures: Array<{ stage: string; info: Record<string, unknown> }> = [];
 	await syncBeforeSearch({
 		cwd,
 		registryDir: registry,
-		// No injected sleep: the default real timer is the loser's wait under observation, the
-		// wall-clock evidence a fixed backoff cannot fake.
-		run: async (args) => {
+		sleep: async (ms) => {
+			sleeps.push(ms);
+		},
+		run: async (args, _cwd, _timeoutMs, _onSpawn, onInfo) => {
 			calls.push(args.join(" "));
-			if (calls.length === 1) {
-				writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
-				setTimeout(() => rmSync(join(cwd, ".codegraph", "codegraph.lock"), { force: true }), 300);
-				return false;
-			}
-			retriedBesideLiveWriter = existsSync(join(cwd, ".codegraph", "codegraph.lock"));
-			return true;
+			// The daemon-live branch already holds the cross-session sync lease, so the only transient the
+			// retry waits out is the daemon lock window that refused this run.
+			if (args[0] === "sync") onInfo?.({ ok: false, exitCode: 1, stderrTail: "database is locked by another process (PID = daemon)" });
+			return args[0] !== "sync" || calls.filter((call) => call === "sync -q").length > 1;
+		},
+		onFailed: (stage, info) => {
+			failures.push({ stage, info: { ...info } });
 		},
 	});
-	const waited = Date.now() - started;
-	assert.deepEqual(calls, ["sync -q", "sync -q"], "the loser retries once, after the winner's writer completed");
-	assert.equal(retriedBesideLiveWriter, false, "the retry runs only after the winner's writer completed");
-	assert.ok(waited < 3_000, `the loser waits on the winner's completion (${waited} ms), bounded far under the old fixed backoff`);
+	assert.deepEqual(calls, ["sync -q", "sync -q"], "a sync the daemon lock refused is retried exactly once");
+	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "exactly one backoff separates the attempts");
+	const backoff = sleeps[0];
+	assert.ok(backoff !== undefined && backoff > 0 && backoff <= 500, `the backoff covers only the daemon lock window: at most 500 ms, got ${backoff} ms`);
+	assert.deepEqual(failures, [], "a successful retry reports nothing");
 });
 
 test("childWorktreeNeedsIndex: only a child in its own unindexed linked worktree needs an index", (t) => {
@@ -3842,6 +3897,59 @@ test("spawnCodegraph: POSIX spawns the plain argument vector and never consults 
 	assert.equal(recorded.resolutions, 0, "S11: the resolver is consulted on win32 only");
 	assert.deepEqual(recorded.calls, [{ command: "codegraph", args: ["sync", "-q"], options: { cwd: tmpdir(), env: process.env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] } }]);
 });
+/** Pins process.platform for the test's lifetime: the child PATH filter reads it directly. */
+function withProcessPlatform(t: test.TestContext, platform: NodeJS.Platform): void {
+	const previous = process.platform;
+	Object.defineProperty(process, "platform", { configurable: true, value: platform });
+	t.after(() => Object.defineProperty(process, "platform", { configurable: true, value: previous }));
+}
+
+/** Sets both PATH spellings for the test's lifetime — one variable on win32, two on POSIX — and
+ * restores each. */
+function withPathEntries(t: test.TestContext, path: string): void {
+	const previousPath = process.env.PATH;
+	const previousWindowsPath = process.env.Path;
+	process.env.Path = path;
+	process.env.PATH = path;
+	t.after(() => {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		if (previousWindowsPath === undefined) delete process.env.Path;
+		else process.env.Path = previousWindowsPath;
+	});
+}
+
+/** The PATH a spawn handed its child, whichever spelling the environment carries. */
+function pathOfEnv(env: NodeJS.ProcessEnv | undefined): string | undefined {
+	return env?.Path ?? env?.PATH;
+}
+
+test("spawnCodegraph: a network PATH entry never reaches the child — the cmd.exe route and the direct node route alike", (t) => {
+	withProcessPlatform(t, "win32");
+	const networkEntry = WIN_BS + WIN_BS + "dead-share" + WIN_BS + "bin";
+	const localEntry = ["C:", "local-bin"].join(WIN_BS);
+	withPathEntries(t, [networkEntry, localEntry].join(";"));
+	for (const entry of [null, RESOLVED]) {
+		const { seam, calls } = recordingSeam("win32", entry);
+		spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], seam);
+		assert.equal(calls.length, 1);
+		const env = calls[0]?.options.env;
+		assert.notStrictEqual(env, process.env, "a copy: the spawning process's own environment keeps its PATH");
+		assert.equal(pathOfEnv(env), localEntry, "the child's PATH holds the local entry alone, so no bare-name lookup of the child can reach the share");
+		assert.deepEqual(Object.keys(env ?? {}), Object.keys(process.env), "every other variable rides along");
+	}
+});
+
+test("spawnCodegraph: with no network entry on PATH the child receives the very environment object", (t) => {
+	withProcessPlatform(t, "win32");
+	withPathEntries(t, ["C:", "local-bin"].join(WIN_BS));
+	for (const entry of [null, RESOLVED]) {
+		const { seam, calls } = recordingSeam("win32", entry);
+		spawnCodegraph(["sync", "-q"], ["ignore", "pipe", "pipe"], seam);
+		assert.strictEqual(calls[0]?.options.env, process.env, "nothing to filter: the very object, never a copy");
+	}
+});
+
 /** A resolved macOS npm-shim fixture (S4): the platform bundle's node and entry script, with
  * the leading flags the bundle's own bin/codegraph passes to its node. */
 const MAC_RESOLVED = {
