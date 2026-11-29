@@ -11,11 +11,12 @@ const SHIM_NAME = "codegraph.cmd";
 /** The launcher file the darwin resolution targets on PATH: the bare `codegraph` a POSIX spawn
  * finds first. */
 const POSIX_LAUNCHER_NAME = "codegraph";
-/** The launcher layout verified on this machine, in a bun global install: the launcher package
- * under `node_modules/@colbymchenry/codegraph`, its npm-shim.js linked to as `codegraph`,
- * spawning the launcher of the platform bundle that sits in the sibling directory. Only this
- * layout is proven: a launcher that does not resolve to it, both bundle files beside the
- * package, is a miss. */
+/** The launcher layout verified on this machine, in a bun global install and — through pnpm's
+ * global cmd-shim marker — in a pnpm global store: the launcher package under
+ * `node_modules/@colbymchenry/codegraph`, its npm-shim.js reached as `codegraph` (linked
+ * directly, or named by pnpm's embedded cmd-shim-target), spawning the launcher of the platform
+ * bundle that sits in the sibling directory. Only this layout is proven: a launcher that does
+ * not resolve to it, both bundle files beside the package, is a miss. */
 const NPM_SHIM_LAYOUT = "node_modules/@colbymchenry/codegraph/npm-shim.js";
 /** The leading arguments the bundle's own bin/codegraph passes to its node, in its order. */
 const DARWIN_NODE_ARGS = ["--liftoff-only", "--disable-warning=ExperimentalWarning", "--max-semi-space-size=16"] as const;
@@ -38,7 +39,8 @@ export interface CodegraphEntry {
  * invocation carries something a direct spawn cannot reproduce, or a same-directory
  * codegraph.exe takes precedence for bare `codegraph`, so a consumer must keep the shim's
  * own spawn and never substitute another target for it); or no launcher the resolution
- * handles on PATH at all (miss — on darwin every launcher but the npm shim is one too). */
+ * handles on PATH at all (miss — on darwin every launcher but the npm shim, linked or named
+ * by pnpm's cmd-shim marker, is one too). */
 export type CodegraphShimResolution =
 	| { status: "entry"; entry: CodegraphEntry }
 	| { status: "rejected" }
@@ -212,14 +214,27 @@ function parseCmdShim(text: string, shimDir: string, exists: (path: string) => b
 	return { node: exists(nodeBesideShim) ? nodeBesideShim : "node", script };
 }
 
+/** pnpm's global bin leaves `codegraph` as pnpm's own POSIX cmd-shim: a regular sh file whose
+ * trailing `# cmd-shim-target=` marker names the file the shim execs — the launcher package's
+ * npm-shim.js in pnpm's global store. The marker is pnpm's machine-readable tail; a launcher
+ * without it is just another unproven wrapper. */
+const PNPM_CMD_SHIM_TARGET = /# cmd-shim-target=(\S+)/;
+
+/** The target pnpm's cmd-shim names, or undefined when the text carries no marker. */
+function pnpmCmdShimTarget(text: string): string | undefined {
+	return PNPM_CMD_SHIM_TARGET.exec(text)?.[1];
+}
+
 /** The darwin resolution: the first `codegraph` on PATH — the one a bare spawn runs — proven
- * as the npm launcher package's own shim script (through its symbolic link), whose sibling
- * platform bundle holds both the node and the entry script the bundle's launcher execs.
+ * as the npm launcher package's own shim script, reached either through its symbolic link (a
+ * bun or npm global install) or through pnpm's own cmd-shim, whose embedded cmd-shim-target
+ * marker names that same npm-shim.js in pnpm's global store. The proven target's sibling
+ * platform bundle must hold both the node and the entry script the bundle's launcher execs.
  * Anything else is a miss, so the caller keeps the launcher exactly as before: no launcher on
  * PATH; a launcher of another shape at the first hit — a plain script, a link straight to a
- * bundle's own bin/codegraph — where the scan stops because the spawn runs that one, never a
- * later directory's shim; a bundle piece missing, which only the shim itself can fetch and
- * start. Never throws. */
+ * bundle's own bin/codegraph, a shim whose marker names anything but the package layout —
+ * where the scan stops because the spawn runs that one, never a later directory's shim; a
+ * bundle piece missing, which only the shim itself can fetch and start. Never throws. */
 function resolveDarwinLauncherWith(io: ResolveCodegraphIo): CodegraphShimResolution {
 	for (const entry of (io.pathEnv() ?? "").split(":")) {
 		const dir = stripPathEntry(entry);
@@ -227,7 +242,16 @@ function resolveDarwinLauncherWith(io: ResolveCodegraphIo): CodegraphShimResolut
 		const launcherPath = posix.join(dir, POSIX_LAUNCHER_NAME);
 		if (!io.exists(launcherPath)) continue;
 		try {
-			const shim = io.realpath(launcherPath);
+			let shim = io.realpath(launcherPath);
+			if (!shim.endsWith("/" + NPM_SHIM_LAYOUT)) {
+				// pnpm's global bin leaves `codegraph` as a regular sh file, not a link: its own
+				// cmd-shim, whose trailing marker names the real target. The marker's target gets
+				// the same validation a linked launcher's realpath does; a launcher without the
+				// marker (any other wrapper, a plain script) is unproven and stays a miss.
+				const marked = pnpmCmdShimTarget(io.read(launcherPath));
+				if (marked === undefined) return { status: "miss" };
+				shim = io.realpath(marked);
+			}
 			if (!shim.endsWith("/" + NPM_SHIM_LAYOUT)) return { status: "miss" };
 			const bundle = posix.join(posix.dirname(posix.dirname(shim)), "codegraph-" + io.platform() + "-" + io.arch());
 			const node = posix.join(bundle, "node");

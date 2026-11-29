@@ -524,6 +524,64 @@ test("resolveCodegraphShimState: on darwin the npm-shim launcher resolves to the
 	clearCodegraphResolveCache();
 });
 
+/** A pnpm global installation as a bare spawn meets it: pnpm's bin directory holds `codegraph`
+ * as pnpm's own cmd-shim — a regular POSIX sh file whose trailing `# cmd-shim-target=` marker
+ * names the launcher package's npm-shim.js in pnpm's global store — with the platform bundle
+ * beside that package exactly as in any npm layout. In memory only. */
+const PNPM_BIN = "/fixture/pnpm-bin";
+const PNPM_SCOPE = "/fixture/pnpm-global/v11/77/node_modules/@colbymchenry";
+const PNPM_SHIM = PNPM_SCOPE + "/codegraph/npm-shim.js";
+const PNPM_BUNDLE = PNPM_SCOPE + "/codegraph-darwin-arm64";
+const PNPM_NODE = PNPM_BUNDLE + "/node";
+const PNPM_SCRIPT = PNPM_BUNDLE + "/lib/dist/bin/codegraph.js";
+const PNPM_ENTRY = { node: PNPM_NODE, nodeArgs: MAC_NODE_ARGS, script: PNPM_SCRIPT };
+/** pnpm's cmd-shim text: the shape the resolver meets, with its embedded target marker. */
+const pnpmShimText = (target: string): string => [
+	"#!/bin/sh",
+	"exec node $basedir/../global/v11/77/node_modules/@colbymchenry/codegraph/npm-shim.js $@",
+	`# cmd-shim-target=${target}`,
+].join("\n");
+const pnpmFiles = (shimText: string): Array<[string, string | null]> => [
+	[PNPM_BIN + "/codegraph", shimText],
+	[PNPM_SHIM, "#!/usr/bin/env node"],
+	[PNPM_NODE, ""],
+	[PNPM_SCRIPT, "cli"],
+];
+
+test("resolveCodegraphShimState: on darwin pnpm's cmd-shim resolves through its embedded cmd-shim-target to the bundle entry", () => {
+	clearCodegraphResolveCache();
+	// The intact pnpm install first on PATH: the regular-file launcher is read for its marker,
+	// whose target is resolved and validated exactly like a symlinked npm-shim.
+	const { io, probes } = fakeWorld({ platform: "darwin", path: "/usr/bin:" + PNPM_BIN, files: pnpmFiles(pnpmShimText(PNPM_SHIM)) });
+	assert.deepEqual(resolveCodegraphShimState(io), { status: "entry", entry: PNPM_ENTRY }, "the bundle's node, the launcher's leading flags, and the entry script behind the pnpm shim");
+	assert.deepEqual(probes.realpaths, [PNPM_BIN + "/codegraph", PNPM_SHIM], "the launcher resolves to itself (a regular file), then its marker's target resolves to the package");
+	clearCodegraphResolveCache();
+});
+
+test("resolveCodegraphShimState: on darwin a pnpm cmd-shim that cannot be proven keeps the launcher's own spawn", () => {
+	const cases: Array<[string, string]> = [
+		["no cmd-shim-target marker", pnpmShimText(PNPM_SHIM).split("\n").slice(0, 2).join("\n")],
+		["a marker naming a non-layout path", pnpmShimText("/fixture/somewhere/else/codegraph.js")],
+		["a marker naming a missing path", pnpmShimText(PNPM_SCOPE + "/codegraph/vanished.js")],
+	];
+	for (const [name, shimText] of cases) {
+		clearCodegraphResolveCache();
+		const { io } = fakeWorld({ platform: "darwin", path: PNPM_BIN, files: pnpmFiles(shimText) });
+		assert.deepEqual(resolveCodegraphShimState(io), { status: "miss" }, name + ": an unproven pnpm shim keeps the launcher spawn");
+	}
+	clearCodegraphResolveCache();
+	// An unreadable launcher is a miss too, exactly like an unresolvable symlink.
+	clearCodegraphResolveCache();
+	const unreadable = fakeWorld({ platform: "darwin", path: PNPM_BIN, files: [[PNPM_BIN + "/codegraph", null], ...pnpmFiles(pnpmShimText(PNPM_SHIM)).slice(1)] });
+	assert.deepEqual(resolveCodegraphShimState(unreadable.io), { status: "miss" }, "a launcher that cannot be read keeps its own spawn");
+	clearCodegraphResolveCache();
+	// A bundle piece missing behind a proven marker is a miss, exactly like the symlinked layout.
+	clearCodegraphResolveCache();
+	const noNode = fakeWorld({ platform: "darwin", path: PNPM_BIN, files: pnpmFiles(pnpmShimText(PNPM_SHIM)).filter(([p]) => p !== PNPM_NODE) });
+	assert.deepEqual(resolveCodegraphShimState(noNode.io), { status: "miss" }, "the pnpm store's missing bundle node keeps the launcher spawn");
+	clearCodegraphResolveCache();
+});
+
 test("resolveCodegraphShimState: on darwin a missing piece of the platform bundle is a miss", () => {
 	const cases: Array<[string, Array<[string, string | null]>]> = [
 		["the bundle's node is absent", [[MAC_SHIM, "shim"], [MAC_SCRIPT, "cli"]]],
