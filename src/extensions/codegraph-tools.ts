@@ -1535,7 +1535,7 @@ export const SYNC_FRESH_WINDOW_MS = 60_000;
  * answered health probe — and when, bound to the generation of the index that signal served,
  * the `.codegraph` directory's filesystem identity: a sync writes inside that directory, but a
  * rebuild replaces it wholesale, and freshness paid against one generation must never serve a
- * different one. Reset at every prompt boundary by clearSearchWindow, so the first search of each user prompt syncs again — or, on win32 beside a live, serving daemon, pays the same freshness through its answered health probe.
+ * different one. Reset at every prompt boundary by clearSearchWindow, so the first search of each user prompt syncs again — or, beside a live, serving daemon, pays the same freshness through its answered health probe.
  */
 const syncFreshAt = new Map<string, { at: number; generation: string }>();
 
@@ -1726,22 +1726,22 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 	}
 	// A live, serving daemon keeps the index fresh by itself: its recursive watcher auto-syncs
 	// every save, so a prompt-first freshness miss beside one spawns no `sync -q` — a full CLI
-	// startup on Windows — and the daemon's answered health probe pays the freshness window a
-	// settled sync would. Anything short of a live daemon with an answered probe — no daemon,
-	// a dead pid, a wedged or hello-silent one (the hello-failure memo answers not-live for its
-	// window) — falls through to the refresh below exactly as before: fail-closed, the refresh
-	// decides freshness.
-	// Win32 only, where the full CLI startup is the cost (S4): beside a live daemon POSIX still runs its own sync.
-	if (process.platform === "win32") {
-		try {
-			if (daemonFor(cwd, opts?.registryDir).alive && (await daemonHealth(cwd, opts?.registryDir)) === "ok") {
-				const generation = indexGeneration(cwd);
-				if (generation !== undefined) syncFreshAt.set(cwd, { at: Date.now(), generation });
-				return false;
-			}
-		} catch {
-			/* fail-closed: the refresh below decides freshness */
+	// startup on every platform — and the daemon's answered health probe pays the freshness
+	// window a settled sync would. Anything short of a live daemon with an answered probe — no
+	// daemon, a dead pid, a wedged or hello-silent one (the hello-failure memo answers not-live
+	// for its window) — falls through to the refresh below exactly as before: fail-closed, the
+	// refresh decides freshness.
+	// Run 4 measured the POSIX prompt-first sync at ~0.3 s on a warm repo and ~0.9 s on a
+	// 21.5k-file repo (the only hot-budget FAIL), so the credit a live daemon's watcher earns
+	// is not a win32-only optimization: same trust on every platform.
+	try {
+		if (daemonFor(cwd, opts?.registryDir).alive && (await daemonHealth(cwd, opts?.registryDir)) === "ok") {
+			const generation = indexGeneration(cwd);
+			if (generation !== undefined) syncFreshAt.set(cwd, { at: Date.now(), generation });
+			return false;
 		}
+	} catch {
+		/* fail-closed: the refresh below decides freshness */
 	}
 	let failed = false;
 	// The generation this refresh runs against, captured before it starts: a completion whose

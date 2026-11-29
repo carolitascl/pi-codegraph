@@ -1680,9 +1680,8 @@ testOnEveryPlatform("a new user prompt ends the freshness window, so the first s
 	assert.deepEqual(calls, [["sync", "-q"], ["sync", "-q"]], "one sync per prompt boundary, not one per search");
 });
 
-test("win32: the first search of a prompt beside a live, serving daemon spawns no sync; the daemon answers", async (t) => {
+test("the first search of a prompt beside a live, serving daemon spawns no sync; the daemon answers", async (t) => {
 	withoutChildEnv(t);
-	if (process.platform !== "win32") return t.skip("the pre-search freshness gate is win32-only");
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	// A live, answering daemon registered for this project: the same fixture the warm gate's
@@ -1730,9 +1729,8 @@ test("win32: the first search of a prompt beside a live, serving daemon spawns n
 	assert.match(second.content[0].text, /daemon answer/);
 });
 
-test("win32: the first search of a prompt with no live daemon still pays exactly one sync spawn", async (t) => {
+test("the first search of a prompt with no live daemon still pays exactly one sync spawn", async (t) => {
 	withoutChildEnv(t);
-	if (process.platform !== "win32") return t.skip("the pre-search freshness gate is win32-only");
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
 	let syncRuns = 0;
