@@ -5,10 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import codegraphFirstGate from "../src/extensions/codegraph-first-gate.ts";
+import * as gateModule from "../src/extensions/codegraph-first-gate.ts";
 
 /** The exact reason a gated persistent-memory read is blocked with. */
 const BLOCK_REASON =
-	"codegraph-first gate: persistent-memory reads come after codegraph (AGENTS.md Memory ordering): a read is blocked while a codegraph query or explore is in flight, when the same turn's tool batch also lists one or a not-yet-credited workspace search, and, once the prompt has searched the workspace, until a query or explore finalizes in the same user prompt. Call codegraph first - a failed or unavailable attempt also counts - then retry this memory read; a memory-only prompt is never gated.";
+	"codegraph-first gate: persistent-memory reads come after codegraph (AGENTS.md Memory ordering): a read is blocked while a codegraph query or explore is in flight, or when the same turn's tool batch also lists a graph execution. Issue the read in its own batch after that call finalizes; a prompt that searched the workspace needs no credit from the model - the gate consults codegraph itself before the first read; a memory-only prompt is never gated.";
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
 
@@ -30,6 +31,11 @@ let fireCtx: { cwd: string } | undefined;
  * mutates it: the default per-test setup unsets the override and restores this afterwards. */
 const INHERITED_GATE_ENV = process.env.GENTLE_CODEGRAPH_MEMORY_GATE;
 
+/** The workspaces the installed gate's consult was asked about, one entry per consult, since the
+ * latest installGate: a read the gate admitted through its own consult adds one, a read a graph
+ * call of the model's own credited adds none, which is how a test tells the two apart. */
+let consulted: string[] = [];
+
 /** A fake pi that records the handler each pi.on registration leaves behind, per event name. */
 function installGate(t: test.TestContext, indexed = true): Map<string, Handler> {
 	// Every default test runs with the override unset, whatever the invoking shell inherited:
@@ -40,6 +46,11 @@ function installGate(t: test.TestContext, indexed = true): Map<string, Handler> 
 		if (INHERITED_GATE_ENV === undefined) delete process.env.GENTLE_CODEGRAPH_MEMORY_GATE;
 		else process.env.GENTLE_CODEGRAPH_MEMORY_GATE = INHERITED_GATE_ENV;
 	});
+	// Every gate gets the recording consult, restored to the production one once the test is
+	// over: an admitted read of a searched prompt then costs one entry above, while a read a
+	// graph call of the model's own credited costs none.
+	consulted = [];
+	recordConsults(t, consulted);
 	const handlers = new Map<string, Handler>();
 	const pi = {
 		on(event: string, handler: Handler) {
@@ -66,34 +77,38 @@ test("(a) a memory-only prompt is not gated: fresh-prompt memory reads pass with
 	}
 });
 
-test("(b) a finalized codegraph call credits the prompt for memory reads", (t) => {
+test("(b) a finalized codegraph call credits the prompt for memory reads", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
-	// The prompt searches the workspace first, so the read below can pass only through the
-	// query's own credit - never through a gate that was never armed.
+	// The prompt searches the workspace first, so the first read below can pass only through
+	// the gate's own consult - never through a gate that was never armed.
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "b-arm", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "b-arm" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the searched prompt blocks the read before the query",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the searched prompt's first read is admitted after the gate's consult, before any query");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "b-arm-2");
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t1", result: { ok: false, error: "daemon down" } });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(c) a failed codegraph call still credits: neither the result nor the end event decides it", (t) => {
+test("(c) a failed codegraph call still credits: neither the result nor the end event decides it", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "c-arm", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "c-arm" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the searched prompt blocks the read first",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the searched prompt's first read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the failed call's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "c-arm-2");
 	// Reading any field besides toolName throws from the end event, so the assertions below
 	// prove the closing handler reads nothing but the call's identity: crediting happens at
 	// the post-execution result, which an errored result satisfies exactly like a success.
@@ -106,26 +121,31 @@ test("(c) a failed codegraph call still credits: neither the result nor the end 
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: true });
 	fire(handlers, "tool_execution_end", ended);
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(d) an mcp__codegraph__ tool call also credits the prompt", (t) => {
+test("(d) an mcp__codegraph__ tool call also credits the prompt", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "d-arm", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "d-arm" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the searched prompt blocks the read before the explore",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the searched prompt's first read is admitted after the gate's consult, before the explore");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the explore's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "d-arm-2");
 	fire(handlers, "tool_execution_start", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "t1", args: { query: "flow" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: true });
 	fire(handlers, "tool_execution_end", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "t1" });
+	const afterExplore = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.equal(consulted.length, afterExplore + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(e) a new user prompt resets the credit", (t) => {
+test("(e) a new user prompt resets the credit", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
@@ -136,10 +156,9 @@ test("(e) a new user prompt resets the credit", (t) => {
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the fresh prompt has no workspace search, so the read passes ungated");
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "e1", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "e1" });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	}, "a fresh prompt with workspace search is gated again until codegraph credits it");
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a fresh prompt with workspace search consults again: the new user prompt reset the credit");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once more: the query's credit did not survive the new prompt");
 });
 
 test("(j) credit survives turn boundaries within one user request", (t) => {
@@ -160,7 +179,7 @@ test("(j) credit survives turn boundaries within one user request", (t) => {
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
 });
 
-test("(k) every before_agent_start resets the credit, user or custom run", (t) => {
+test("(k) every before_agent_start resets the credit, user or custom run", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "explore", query: "flow" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
@@ -170,13 +189,12 @@ test("(k) every before_agent_start resets the credit, user or custom run", (t) =
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the reset prompt carries no workspace search either");
 	fire(handlers, "tool_execution_start", { toolName: "find", toolCallId: "k1", args: { pattern: "*.ts" } });
 	fire(handlers, "tool_result", { toolCallId: "k1" });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	});
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the reset prompt that then searched consults again: a custom before_agent_start reset the credit too");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once more: the credit did not survive the reset");
 });
 
-test("(q) a steering user message delivered inside the running loop resets the credit without before_agent_start", (t) => {
+test("(q) a steering user message delivered inside the running loop resets the credit without before_agent_start", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "q-arm", args: { pattern: "symbol" } });
@@ -184,7 +202,9 @@ test("(q) a steering user message delivered inside the running loop resets the c
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t1" });
+	const before = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.equal(consulted.length, before + 0, "credited by the model's own graph call: no consult");
 	// Pi (1.2.0+) consumes steering inside the current agent loop with no second
 	// before_agent_start: the delivered user message must re-open the window itself,
 	// credit and search activity both - the steered turn starts with clean activity state.
@@ -195,20 +215,21 @@ test("(q) a steering user message delivered inside the running loop resets the c
 	// deliveries never expire re-earned credit.
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "q-arm-2", args: { pattern: "lease" } });
 	fire(handlers, "tool_result", { toolCallId: "q-arm-2" });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	}, "the steered prompt's own search re-arms the gate");
+	const steered = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the steered prompt's own search consults again: the delivered user message reset the credit");
+	assert.equal(consulted.length, steered + 1, "the gate consulted codegraph once for the uncredited prompt");
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t2", args: { operation: "query", query: "lease" } });
 	fire(handlers, "tool_result", { toolCallId: "t2", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t2" });
 	for (const role of ["assistant", "toolResult", "custom"]) {
 		fire(handlers, "message_end", { message: { role, content: "not a user prompt" } });
 	}
+	const afterDeliveries = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "only a delivered user message resets the window");
+	assert.equal(consulted.length, afterDeliveries + 0, "no consult: the non-user deliveries left the credit in place");
 });
 
-test("(r) a queued follow-up user message consumed after agent_end resets the credit without before_agent_start", (t) => {
+test("(r) a queued follow-up user message consumed after agent_end resets the credit without before_agent_start", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "r-arm", args: { pattern: "symbol" } });
@@ -216,7 +237,9 @@ test("(r) a queued follow-up user message consumed after agent_end resets the cr
 	fire(handlers, "tool_execution_start", { toolName: "mcp__codegraph__codegraph_query", toolCallId: "t1", args: { query: "flow" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "mcp__codegraph__codegraph_query", toolCallId: "t1" });
+	const before = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_get_observation" }), undefined);
+	assert.equal(consulted.length, before + 0, "credited by the model's own graph call: no consult");
 	// The run ends and queued follow-ups continue the loop: agent_start may fire again, but
 	// before_agent_start does not - the delivered follow-up must reset the window on delivery.
 	handlers.get("agent_end")?.({ messages: [] });
@@ -226,10 +249,9 @@ test("(r) a queued follow-up user message consumed after agent_end resets the cr
 	// The follow-up's own search re-arms the gate until its own query or explore credits it.
 	fire(handlers, "tool_execution_start", { toolName: "find", toolCallId: "r-arm-2", args: { pattern: "*.ts" } });
 	fire(handlers, "tool_result", { toolCallId: "r-arm-2" });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_get_observation" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	}, "the follow-up prompt's own search re-arms the gate");
+	const followUp = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_get_observation" }), undefined, "the follow-up prompt's own search consults again: the delivered follow-up reset the credit");
+	assert.equal(consulted.length, followUp + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
 test("(f) memory writes are never blocked, even before any codegraph call", (t) => {
@@ -240,17 +262,15 @@ test("(f) memory writes are never blocked, even before any codegraph call", (t) 
 	}
 });
 
-test("(g) every persistent-memory read is blocked in a prompt that searched the workspace", (t) => {
+test("(g) every persistent-memory read in a prompt that searched the workspace is admitted after the gate's own consult", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "g1", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "g1" });
-	for (const toolName of ["mem_context", "mem_search", "mem_get_observation"]) {
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName }),
-			{ block: true, reason: BLOCK_REASON },
-			`${toolName} must come after codegraph`,
-		);
+	for (const [index, toolName] of ["mem_context", "mem_search", "mem_get_observation"].entries()) {
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName }), undefined, `${toolName} is admitted: a searched prompt no longer refuses any memory read`);
+		assert.equal(consulted.length, before + (index === 0 ? 1 : 0), index === 0 ? "the prompt's first read consulted codegraph once" : "the consulted prompt's later reads consult nothing more");
 	}
 });
 
@@ -260,7 +280,7 @@ test("(h) non-memory tools are never blocked by the gate", (t) => {
 	assert.equal(fire(handlers, "tool_call", { toolName: "read" }), undefined);
 });
 
-test("(i) a hostile event payload never throws: the guards return undefined", (t) => {
+test("(i) a hostile event payload never throws: the guards return undefined", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// The prompt has searched the workspace, so every memory read below runs behind the armed gate.
@@ -302,10 +322,9 @@ test("(i) a hostile event payload never throws: the guards return undefined", (t
 	}
 	assert.doesNotThrow(() => fire(handlers, "message_end", null));
 	assert.doesNotThrow(() => fire(handlers, "message_end", undefined));
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	});
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the searched prompt's read is admitted after the gate's consult: no hostile payload armed a refusal");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
 test("(l) memory reads stay blocked while a graph execution is still active; a new graph call after credit re-opens the window", (t) => {
@@ -334,7 +353,7 @@ test("(l) memory reads stay blocked while a graph execution is still active; a n
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
 });
 
-test("(m) only a query or explore completion credits the window: an init completion never does", (t) => {
+test("(m) only a query or explore completion credits the window: an init completion never does, so the read after it consults", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "m1", args: { pattern: "symbol" } });
@@ -344,24 +363,30 @@ test("(m) only a query or explore completion credits the window: an init complet
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "i1", args: { operation: "init" } });
 	fire(handlers, "tool_result", { toolCallId: "i1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "i1", result: { ok: true } });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	}, "an init completion must not credit the memory window");
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an init completion credits nothing, so the read is admitted only after the gate's own consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the next completion's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "m-arm-1");
 	// The MCP proxy surface encodes the operation in its tool name: a non-query/explore name
 	// never credits either.
 	fire(handlers, "tool_execution_start", { toolName: "mcp__codegraph__codegraph_status", toolCallId: "s1", args: {} });
 	fire(handlers, "tool_result", { toolCallId: "s1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "mcp__codegraph__codegraph_status", toolCallId: "s1", result: { ok: true } });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	}, "an MCP non-query/explore completion must not credit either");
+	const afterStatus = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an MCP non-query/explore completion credits nothing either: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterStatus + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the failed query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "m-arm-2");
 	// A failed query still credits: the crediting path never reads the result payload.
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "q1", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "q1", isError: true });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "q1", result: { ok: false, error: "daemon down" } });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a failed query credits like any finalized attempt");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	// An explore through the MCP proxy name credits too - under an armed gate, so the
 	// assertion can pass only through the explore's own credit.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -370,7 +395,9 @@ test("(m) only a query or explore completion credits the window: an init complet
 	fire(handlers, "tool_execution_start", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "e1", args: { query: "flow" } });
 	fire(handlers, "tool_result", { toolCallId: "e1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "e1", result: { ok: false } });
+	const afterExplore = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an MCP explore credits");
+	assert.equal(consulted.length, afterExplore + 0, "credited by the model's own graph call: no consult");
 	// A hostile args payload never throws and never credits an unknown operation.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "m3", args: { pattern: "symbol" } });
@@ -383,10 +410,9 @@ test("(m) only a query or explore completion credits the window: an init complet
 	});
 	assert.doesNotThrow(() => fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "x1", args: explosiveArgs }));
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "x1", result: { ok: true } });
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-		block: true,
-		reason: BLOCK_REASON,
-	}, "an unreadable operation stays uncredited");
+	const afterHostile = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an unreadable operation stays uncredited: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterHostile + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
 test("(n) a workspace without a codegraph index passes memory reads with no graph involvement", (t) => {
@@ -404,7 +430,7 @@ test("(n) a workspace without a codegraph index passes memory reads with no grap
 	// without the CLI are never blocked either.
 });
 
-test("(o) the override matrix: =1 forces the gate on without an index, =0 off with one, any other value defers to the index", (t) => {
+test("(o) the override matrix: =1 forces the gate on without an index, =0 off with one, any other value defers to the index", async (t) => {
 	const previous = process.env.GENTLE_CODEGRAPH_MEMORY_GATE;
 	t.after(() => {
 		if (previous === undefined) delete process.env.GENTLE_CODEGRAPH_MEMORY_GATE;
@@ -419,11 +445,18 @@ test("(o) the override matrix: =1 forces the gate on without an index, =0 off wi
 	fire(handlers, "tool_result", { toolCallId: "o1" });
 
 	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "1";
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), { block: true, reason: BLOCK_REASON }, "=1 forces the gate on even where no index exists");
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "=1 forces the gate on even where no index exists: the searched prompt's read consults");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the finalized query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "o-arm-2");
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t1", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "t1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t1" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the forced gate still credits a finalized query");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 
 	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "0";
 	fireCtx = indexed;
@@ -432,13 +465,29 @@ test("(o) the override matrix: =1 forces the gate on without an index, =0 off wi
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t2", args: { operation: "query", query: "symbol" } });
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "still off while a graph call is mid-window");
 
+	fire(handlers, "tool_result", { toolCallId: "t2", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t2" });
 	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "yes";
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), { block: true, reason: BLOCK_REASON }, "any other value defers to the index, which exists here");
+	// Deferring to the index is evidenced through the consult: the gate is on where an index
+	// exists, so a searched prompt's read consults once, and off where none exists.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "o-arm-3");
+	const deferredOn = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "any other value defers to the index, which exists here: the gate is on, so the read consults");
+	assert.equal(consulted.length, deferredOn + 1, "deferred on: one consult for the uncredited prompt");
 	fireCtx = bare;
-	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "deferred to an absent index: the gate is off");
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "o-arm-4");
+	const deferredOff = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "deferred to an absent index: the gate is off");
+	assert.equal(consulted.length, deferredOff + 0, "deferred off: no consult");
 	delete process.env.GENTLE_CODEGRAPH_MEMORY_GATE;
 	fireCtx = indexed;
-	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), { block: true, reason: BLOCK_REASON }, "unset defers to the index too");
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "o-arm-5");
+	const unsetOn = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "unset defers to the index too: on where an index exists, so the read consults");
+	assert.equal(consulted.length, unsetOn + 1, "unset defers on: one consult");
 });
 
 test("(p) a host ctx without a workspace cwd fails open: the gate never breaks the call", (t) => {
@@ -456,16 +505,15 @@ test("(p) a host ctx without a workspace cwd fails open: the gate never breaks t
 test("(s) the default per-test setup unsets an inherited GENTLE_CODEGRAPH_MEMORY_GATE and restores it afterwards", async (t) => {
 	// The invoking shell may export either override; every default test must still see the
 	// index-driven behavior, and the inherited value must be back once the test is over.
-	await t.test("default tests run with the override unset", (inner) => {
+	await t.test("default tests run with the override unset", async (inner) => {
 		process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "0";
 		const disabled = installGate(inner);
 		fire(disabled, "before_agent_start", { messageType: "user" });
 		fire(disabled, "tool_execution_start", { toolName: "grep", toolCallId: "s-arm-0", args: { pattern: "symbol" } });
 		fire(disabled, "tool_result", { toolCallId: "s-arm-0" });
-		assert.deepEqual(fire(disabled, "tool_call", { toolName: "mem_search" }), {
-			block: true,
-			reason: BLOCK_REASON,
-		}, "an inherited =0 must not disable the gate for a default test");
+		const before = consulted.length;
+		assert.equal(await fire(disabled, "tool_call", { toolName: "mem_search" }), undefined, "an inherited =0 must not disable the gate for a default test: the searched prompt's read consults");
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 		process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "1";
 		const forced = installGate(inner, false);
 		fire(forced, "before_agent_start", { messageType: "user" });
@@ -476,7 +524,7 @@ test("(s) the default per-test setup unsets an inherited GENTLE_CODEGRAPH_MEMORY
 	assert.equal(process.env.GENTLE_CODEGRAPH_MEMORY_GATE, INHERITED_GATE_ENV, "the inherited override is restored after the test");
 });
 
-test("(t) the search-signal matrix: only a prompt that searched the workspace is gated, whatever the signal", (t) => {
+test("(t) the search-signal matrix: a prompt that searched the workspace consults before its first memory read, whatever the signal", async (t) => {
 	const signals: Array<[string, Record<string, unknown>]> = [
 		["a grep tool execution", { toolName: "grep", toolCallId: "q1", args: { pattern: "symbol" } }],
 		["a find tool execution", { toolName: "find", toolCallId: "q2", args: { pattern: "*.ts" } }],
@@ -495,10 +543,9 @@ test("(t) the search-signal matrix: only a prompt that searched the workspace is
 		fire(handlers, "tool_execution_start", event);
 		assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${label}: a started but unconfirmed search has not searched yet either`);
 		fire(handlers, "tool_result", { toolCallId: (event as { toolCallId?: unknown }).toolCallId, ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) });
-		assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), {
-			block: true,
-			reason: BLOCK_REASON,
-		}, `${label} arms the gate once its result confirms the search ran`);
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${label} arms the gate once its result confirms the search ran: the read is admitted after the gate's consult`);
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	}
 });
 
@@ -552,7 +599,7 @@ test("(v) a searched prompt passes once credit finalizes, and an in-flight codeg
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "finalized credit passes with no search activity");
 });
 
-test("(w) a CLI query or explore through bash credits like a graph tool call; init and status never do", (t) => {
+test("(w) a CLI query or explore through bash credits like a graph tool call; init and status never do", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "w-arm", args: { pattern: "symbol" } });
@@ -565,7 +612,9 @@ test("(w) a CLI query or explore through bash credits like a graph tool call; in
 	);
 	fire(handlers, "tool_result", { toolCallId: "w1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "w1" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a finalized CLI query credits the prompt");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "w-arm-2", args: { pattern: "symbol" } });
@@ -577,15 +626,18 @@ test("(w) a CLI query or explore through bash credits like a graph tool call; in
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
 	}
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"init and status completions never credit",
-	);
+	const afterInit = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "init and status completions never credit: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterInit + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the explore's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "w-arm-3");
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "w4", args: { command: "codegraph explore -p /worktree main" } });
 	fire(handlers, "tool_result", { toolCallId: "w4", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "w4" });
+	const afterExplore = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a finalized CLI explore credits even when it failed");
+	assert.equal(consulted.length, afterExplore + 0, "credited by the model's own graph call: no consult");
 });
 
 test("(x) a parallel batch that mixes memory reads with graph calls never admits the memory read, whichever order it lists", (t) => {
@@ -665,7 +717,7 @@ test("(x) a parallel batch that mixes memory reads with graph calls never admits
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "no hostile payload armed the batch refusal");
 });
 
-test("(y) the CLI credit needs an executable command position, not quoted command text", (t) => {
+test("(y) the CLI credit needs an executable command position, not quoted command text", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "y-arm", args: { pattern: "symbol" } });
@@ -675,20 +727,23 @@ test("(y) the CLI credit needs an executable command position, not quoted comman
 		["y2", "echo \"before anything else, run codegraph query symbol\""],
 	] as const) {
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			id + " while it runs: quoted command text is not a graph execution",
-		);
-		// The successful result is dispatched too, so a parser that ever mistook the quoted
-		// text for a query would grant credit here and fail the assertion below.
+		const running = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, id + " while it runs: quoted command text is not a graph execution, so the read is admitted after the gate's consult");
+		assert.equal(consulted.length, running + 1, "the gate consulted codegraph once for the uncredited prompt");
+		// The consult credited this prompt: the completion's credit is measured in a fresh
+		// one. The successful result is dispatched too, so a parser that ever mistook the quoted
+		// text for a query would grant credit there and fail the assertion below.
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id);
+		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_result", { toolCallId: id, isError: false, structuredContent: { exit_code: 0 } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			"the completed " + id + " never credits the prompt",
-		);
+		const completed = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the completed " + id + " never credits the prompt: the read is admitted after the gate's consult");
+		assert.equal(consulted.length, completed + 1, "the gate consulted codegraph once for the still-uncredited prompt");
+		// The consult credited this prompt again, so the next shape is measured in a fresh one.
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id + "-next");
 	}
 	// An actual CLI query in a command position - here the final command of an && list -
 	// still counts start to end: its list's success is the proof execution reached it.
@@ -700,7 +755,9 @@ test("(y) the CLI credit needs an executable command position, not quoted comman
 	);
 	fire(handlers, "tool_result", { toolCallId: "y3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "y3" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a command-position CLI query still credits once finalized");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
 test("(z) a batch that mixes memory reads with an unrelated _query tool is not a graph batch", (t) => {
@@ -726,7 +783,7 @@ test("(z) a batch that mixes memory reads with an unrelated _query tool is not a
 	);
 });
 
-test("(aa) a CLI query preceded by shell assignments credits like a plain invocation; quoted assignment text never does", (t) => {
+test("(aa) a CLI query preceded by shell assignments credits like a plain invocation; quoted assignment text never does", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aa-arm", args: { pattern: "symbol" } });
@@ -741,7 +798,9 @@ test("(aa) a CLI query preceded by shell assignments credits like a plain invoca
 	);
 	fire(handlers, "tool_result", { toolCallId: "aa1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aa1" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a finalized assigned CLI query credits the prompt");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	// Several assignments, and an explore, behave the same.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aa-arm-2", args: { pattern: "symbol" } });
@@ -749,28 +808,29 @@ test("(aa) a CLI query preceded by shell assignments credits like a plain invoca
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aa2", args: { command: "NO_COLOR=1 LANG=C.UTF-8 codegraph explore -p /worktree main" } });
 	fire(handlers, "tool_result", { toolCallId: "aa2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aa2" });
+	const afterExplore = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an assigned CLI explore credits even when it failed");
+	assert.equal(consulted.length, afterExplore + 0, "credited by the model's own graph call: no consult");
 	// An assignment word that is not leading is an argument, not an environment prefix, and
-	// quoted text stays data: neither runs codegraph.
-	fire(handlers, "before_agent_start", { messageType: "user" });
-	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aa-arm-3", args: { pattern: "symbol" } });
-	fire(handlers, "tool_result", { toolCallId: "aa-arm-3" });
+	// quoted text stays data: neither runs codegraph. Each shape gets its own searched prompt,
+	// set up inside the loop: the shape before it had the gate consult and credit the prompt
+	// it ran in.
 	for (const [id, command] of [
 		["aa3", "echo LC_ALL=C codegraph query symbol"],
 		["aa4", "printf '%s\\n' 'note; LC_ALL=C codegraph query symbol'"],
 	] as const) {
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id);
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_result", { toolCallId: id, isError: false, structuredContent: { exit_code: 0 } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			`${id} never credits: no executable codegraph invocation`,
-		);
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${id} never credits: no executable codegraph invocation, so the read is admitted after the gate's consult`);
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	}
 });
 
-test("(ab) separators and command words inside quotes are data; the shell's command wrapper still runs the query it wraps", (t) => {
+test("(ab) separators and command words inside quotes are data; the shell's command wrapper still runs the query it wraps", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// The quoted semicolon is printf data, so nothing graph-shaped ever runs: with no search
@@ -792,21 +852,21 @@ test("(ab) separators and command words inside quotes are data; the shell's comm
 	);
 	fire(handlers, "tool_result", { toolCallId: "ab2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ab2" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a finalized wrapped query credits, failure included");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ab-arm-2", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "ab-arm-2" });
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ab3", args: { command: "command -v codegraph" } });
 	fire(handlers, "tool_result", { toolCallId: "ab3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ab3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the lookup form never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the lookup form never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(ac) an invocation a failed && guard skips never credits; a list's success proves its final query ran", (t) => {
+test("(ac) an invocation a failed && guard skips never credits; a list's success proves its final query ran", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ac-arm", args: { pattern: "symbol" } });
@@ -821,17 +881,20 @@ test("(ac) an invocation a failed && guard skips never credits; a list's success
 	);
 	fire(handlers, "tool_result", { toolCallId: "ac1", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ac1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a guard that failed before the query credits nothing",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a guard that failed before the query credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The same shape with the guard satisfied exits through codegraph itself: a non-error
 	// result proves execution reached the final invocation.
+	// The consult credited this prompt: the satisfied guard's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ac-satisfied-arm");
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ac2", args: { command: "cd /tmp && codegraph query symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "ac2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ac2" });
+	const afterSatisfied = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the satisfied guard's success proves the final query ran");
+	assert.equal(consulted.length, afterSatisfied + 0, "credited by the model's own graph call: no consult");
 	// An error result for that shape is the undecidable one - a failed query behind a
 	// satisfied guard looks exactly like a skipped one - and an || guard stays undecidable
 	// even on success, as does a guarded invocation with commands following it. Every guard
@@ -847,20 +910,23 @@ test("(ac) an invocation a failed && guard skips never credits; a list's success
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_result", { toolCallId: id, isError, structuredContent: { exit_code: isError ? 1 : 0 } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			`${id} cannot prove the invocation ran, so it never credits`,
-		);
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${id} cannot prove the invocation ran, so it never credits: the read is admitted after the gate's consult`);
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+		// The consult credited this prompt: the next shape is measured in a fresh one.
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id);
 	}
 	// An unconditional position still credits any result, failure included.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ac6", args: { command: "codegraph query symbol -p /worktree" } });
 	fire(handlers, "tool_result", { toolCallId: "ac6", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ac6" });
+	const afterUnguarded = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the unguarded position credits a failed query like any finalized attempt");
+	assert.equal(consulted.length, afterUnguarded + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ad) start and end events alone never credit: credit waits for the post-execution tool_result", (t) => {
+test("(ad) start and end events alone never credit: credit waits for the post-execution tool_result", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ad-arm", args: { pattern: "symbol" } });
@@ -869,62 +935,65 @@ test("(ad) start and end events alone never credit: credit waits for the post-ex
 	// the post-execution hook never does, and only that hook may grant credit.
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t9", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t9", result: { isError: true } });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"an end event with no tool_result behind it is an unexecuted call: no credit",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an end event with no tool_result behind it is an unexecuted call: no credit, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the bash-carried shape is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ad-arm-1b");
 	// The same shape through the bash workflow, then a genuinely executed query credits.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ad2", args: { command: "codegraph query symbol" } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ad2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the bash-carried shape is equally unexecuted",
-	);
+	const afterBashShape = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the bash-carried shape is equally unexecuted: no credit, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterBashShape + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the executed query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ad-arm-1c");
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "t10", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "t10", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "t10" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an executed query credits through its tool_result");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	// A tool_result with no matching start never credits either.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ad-arm-2", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "ad-arm-2" });
 	fire(handlers, "tool_result", { toolCallId: "never-started", isError: false });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"an orphan tool_result credits nothing",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an orphan tool_result credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(ae) a batch that lists a memory read with a workspace search refuses the read until credit settles", (t) => {
+test("(ae) a batch that lists a memory read with a workspace search admits the read after the gate's consult", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// Pi admits a batch's calls before running any of them, so the later grep's start event
-	// cannot arm the gate in time: the batch composition itself must refuse the read,
+	// cannot arm the gate in time: the batch composition itself must bring the gate's consult,
 	// whichever position lists it.
 	fire(handlers, "message_end", { message: { role: "assistant", content: [
 		{ type: "text", text: "checking memory and code" },
 		{ type: "toolCall", id: "m1", name: "mem_search", arguments: { query: "lease" } },
 		{ type: "toolCall", id: "s1", name: "grep", arguments: { pattern: "symbol" } },
 	] } });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m1" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the read listed before the search is blocked by the batch composition",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m1" }), undefined, "the read listed before the search is admitted: the batch composition itself makes the gate consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the next batch is measured in a fresh unsearched one,
+	// where only its own composition can make the gate consult.
+	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "message_end", { message: { role: "assistant", content: [
 		{ type: "toolCall", id: "s2", name: "bash", arguments: { command: "rg -n lease lib" } },
 		{ type: "toolCall", id: "m2", name: "mem_context", arguments: {} },
 	] } });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_context", toolCallId: "m2" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a bash search in the batch refuses the read after it too",
-	);
-	// Settled credit makes the same mixed batch eligible again, and a memory-only batch
-	// never was refused.
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_context", toolCallId: "m2" }), undefined, "a bash search in the batch admits the read after it too: the composition again makes the gate consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// Settled credit makes the same mixed batch consult-free again, and a memory-only batch
+	// never consulted. That credit is measured in a fresh unsearched prompt as well, where the
+	// next batch's own composition is the only thing that could make the gate consult.
+	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "ae1", args: { operation: "query", query: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "ae1", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "ae1" });
@@ -932,14 +1001,16 @@ test("(ae) a batch that lists a memory read with a workspace search refuses the 
 		{ type: "toolCall", id: "s3", name: "grep", arguments: { pattern: "symbol" } },
 		{ type: "toolCall", id: "m3", name: "mem_search", arguments: { query: "lease" } },
 	] } });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m3" }), undefined, "settled credit leaves the search-mixed batch eligible");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	fire(handlers, "message_end", { message: { role: "assistant", content: [
 		{ type: "toolCall", id: "m4", name: "mem_search", arguments: { query: "lease" } },
 	] } });
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m4" }), undefined, "a memory-only batch is admitted");
 });
 
-test("(af) command text inside a bash comment is data: an execution named only in a comment never runs", (t) => {
+test("(af) command text inside a bash comment is data: an execution named only in a comment never runs", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "af-arm", args: { pattern: "symbol" } });
@@ -949,19 +1020,22 @@ test("(af) command text inside a bash comment is data: an execution named only i
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "af1", args: { command: "true # note; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "af1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "af1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query named only inside a comment never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query named only inside a comment never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the real command's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "af-arm-2");
 	// The same shape with an uncommented semicolon runs the query for real.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "af2", args: { command: "true; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "af2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "af2" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an actual command after an uncommented semicolon still credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ag) an assignment whose value is quoted still prefixes the executable: the query runs", (t) => {
+test("(ag) an assignment whose value is quoted still prefixes the executable: the query runs", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// A fresh, unsearched prompt: the read below can be blocked only by the active graph
@@ -984,14 +1058,12 @@ test("(ag) an assignment whose value is quoted still prefixes the executable: th
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ag2", args: { command: "printf '%s\\n' 'LC_ALL=\"C\" codegraph query lease'" } });
 	fire(handlers, "tool_result", { toolCallId: "ag2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ag2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a wholly quoted assignment still never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a wholly quoted assignment still never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(ah) an && guard guards every stage of the pipeline it introduces", (t) => {
+test("(ah) an && guard guards every stage of the pipeline it introduces", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ah-arm", args: { pattern: "symbol" } });
@@ -1001,17 +1073,20 @@ test("(ah) an && guard guards every stage of the pipeline it introduces", (t) =>
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ah1", args: { command: "false && printf x | codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ah1", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ah1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a pipeline an unsatisfied guard skips never credits on error",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a pipeline an unsatisfied guard skips never credits on error: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The satisfied guard's overall success proves execution reached the pipeline's final
 	// stage: its status is the status the call reports.
+	// The consult credited this prompt: the satisfied guard's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ah-satisfied-arm");
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ah2", args: { command: "true && printf x | codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ah2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ah2" });
+	const afterSatisfied = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the satisfied guard's pipeline success credits its final query");
+	assert.equal(consulted.length, afterSatisfied + 0, "credited by the model's own graph call: no consult");
 	// The ah2 credit must not mask the standalone pipeline's own outcome: a fresh prompt and
 	// a fresh search re-arm the gate, so the final assertion depends on ah3 alone.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1021,10 +1096,12 @@ test("(ah) an && guard guards every stage of the pipeline it introduces", (t) =>
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ah3", args: { command: "printf x | codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ah3", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ah3" });
+	const afterStandalone = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a standalone pipeline's failed final query still ran and credits");
+	assert.equal(consulted.length, afterStandalone + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ai) a subshell's commands stay under the outer list's guard", (t) => {
+test("(ai) a subshell's commands stay under the outer list's guard", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ai-arm", args: { pattern: "symbol" } });
@@ -1034,20 +1111,23 @@ test("(ai) a subshell's commands stay under the outer list's guard", (t) => {
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ai1", args: { command: "false && (true; codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "ai1", isError: true });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ai1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query inside a subshell an outer guard skipped never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query inside a subshell an outer guard skipped never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the unguarded subshell is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ai-arm-2");
 	// An unguarded subshell always runs its unconditional inner commands, so its query
 	// credits like any unconditional position - failure included.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ai2", args: { command: "(true; codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "ai2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ai2" });
+	const afterUnguarded = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an unguarded subshell credits its executed query, failure included");
+	assert.equal(consulted.length, afterUnguarded + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(aj) a trailing newline terminates the command instead of starting a following one", (t) => {
+test("(aj) a trailing newline terminates the command instead of starting a following one", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aj-arm", args: { pattern: "symbol" } });
@@ -1057,7 +1137,9 @@ test("(aj) a trailing newline terminates the command instead of starting a follo
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aj1", args: { command: "cd /tmp && codegraph query lease\n" } });
 	fire(handlers, "tool_result", { toolCallId: "aj1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aj1" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a trailing newline keeps the query final, so the successful list credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	// A newline before a real command makes the query non-final: the follower's status is
 	// the call's result, which proves nothing about the query.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1066,14 +1148,12 @@ test("(aj) a trailing newline terminates the command instead of starting a follo
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aj2", args: { command: "cd /tmp && codegraph query lease\necho done" } });
 	fire(handlers, "tool_result", { toolCallId: "aj2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aj2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a newline before a real following command keeps the query non-final",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a newline before a real following command keeps the query non-final: it never credits, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(ak) quoted output text is not a workspace search: only a command-position search tool counts", (t) => {
+test("(ak) quoted output text is not a workspace search: only a command-position search tool makes the gate consult", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// The batch side: a read mixed with a bash call that only prints a search tool's name is
@@ -1096,24 +1176,22 @@ test("(ak) quoted output text is not a workspace search: only a command-position
 	// A bash call that runs a search tool in command position still arms the gate.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "b2", args: { command: "find lib -name gate.ts" } });
 	fire(handlers, "tool_result", { toolCallId: "b2", isError: false, structuredContent: { exit_code: 0 } });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a command-position find still arms the gate",
-	);
-	// And a batch that runs the search still refuses a read listed beside it.
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a command-position find still marks the prompt as searched: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// And a batch that runs the search still brings the gate's consult for the read beside it.
+	// The consult credited this prompt: the batch below is measured in a fresh unsearched one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "message_end", { message: { role: "assistant", content: [
 		{ type: "toolCall", id: "m2", name: "mem_search", arguments: { query: "lease" } },
 		{ type: "toolCall", id: "b3", name: "bash", arguments: { command: "find lib -name gate.ts" } },
 	] } });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m2" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a batch that runs find still refuses the read until credit settles",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m2" }), undefined, "a batch that runs find admits the read too: the composition alone makes the gate consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(al) a batch that mixes a memory read with any native codegraph call - init included - refuses the read", (t) => {
+test("(al) a batch that mixes a memory read with any native codegraph call - init included - refuses the read", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// The session tool running init is an active graph execution, exactly as at execution
@@ -1138,22 +1216,20 @@ test("(al) a batch that mixes a memory read with any native codegraph call - ini
 		"a bash-run codegraph init mixes the batch too",
 	);
 	// Init still earns no query credit once it executes. A batch-free assistant message first
-	// clears the mixed-batch flags the init batches above set, so the blocked read below can
-	// owe its block only to the init's missing credit, not to the stale batch mix.
+	// clears the mixed-batch flags the init batches above set, so the read below can
+	// owe its consult only to the init's missing credit, not to the stale batch mix.
 	fire(handlers, "message_end", { message: { role: "assistant", content: [{ type: "text", text: "waiting for the index" }] } });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "al-arm", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "al-arm" });
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "g2", args: { operation: "init" } });
 	fire(handlers, "tool_result", { toolCallId: "g2", isError: false });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "g2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"an init completion never credits the window",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an init completion never credits the window: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(am) a terminal query inside a guarded subshell credits on the call's success; skipped and followed shapes stay uncredited", (t) => {
+test("(am) a terminal query inside a guarded subshell credits on the call's success; skipped and followed shapes stay uncredited", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "am-arm", args: { pattern: "symbol" } });
@@ -1168,7 +1244,9 @@ test("(am) a terminal query inside a guarded subshell credits on the call's succ
 	);
 	fire(handlers, "tool_result", { toolCallId: "am1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "am1" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a successful terminal query inside a guarded subshell credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	// false fails, so bash skips the whole subshell: the error result is exactly what a
 	// skipped group and a failed one share, and neither may credit.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1177,11 +1255,9 @@ test("(am) a terminal query inside a guarded subshell credits on the call's succ
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "am2", args: { command: "false && (codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "am2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "am2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a guarded subshell the guard skipped never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a guarded subshell the guard skipped never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A command after the closing parenthesis takes over the call's status, so the call's
 	// success proves nothing about the query inside the group.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1190,14 +1266,12 @@ test("(am) a terminal query inside a guarded subshell credits on the call's succ
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "am3", args: { command: "true && (codegraph query lease); echo done" } });
 	fire(handlers, "tool_result", { toolCallId: "am3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "am3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a guarded subshell query followed by another command never credits",
-	);
+	const afterFollowed = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a guarded subshell query followed by another command never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterFollowed + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(an) the trailing scan passes comment lines: a command after them uncredits; only comments and blanks keep the query final", (t) => {
+test("(an) the trailing scan passes comment lines: a command after them uncredits; only comments and blanks keep the query final", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "an-arm", args: { pattern: "symbol" } });
@@ -1207,20 +1281,23 @@ test("(an) the trailing scan passes comment lines: a command after them uncredit
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "an1", args: { command: "false && codegraph query lease\n# note\ntrue" } });
 	fire(handlers, "tool_result", { toolCallId: "an1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "an1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query skipped before a comment line and a real command never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query skipped before a comment line and a real command never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the comment-only rest is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "an-arm-2");
 	// Comment and blank lines alone execute nothing, so the query stays the final command
 	// and the satisfied list's success still proves it ran.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "an2", args: { command: "cd /tmp && codegraph query lease\n# note\n\n" } });
 	fire(handlers, "tool_result", { toolCallId: "an2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "an2" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a rest of only comment and blank lines keeps the query final, so success credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ao) a negation over the query's group inverts the reported status, so a success no longer proves it ran", (t) => {
+test("(ao) a negation over the query's group inverts the reported status, so a success no longer proves it ran", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ao-arm", args: { pattern: "symbol" } });
@@ -1230,11 +1307,9 @@ test("(ao) a negation over the query's group inverts the reported status, so a s
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ao1", args: { command: "! (false && codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "ao1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ao1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query a negated group skipped never credits on the inverted success",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query a negated group skipped never credits on the inverted success: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The same inversion hides a failed query behind a successful call: `! (true && codegraph
 	// query lease)` reports success exactly when the group failed, so success proves nothing.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1243,11 +1318,9 @@ test("(ao) a negation over the query's group inverts the reported status, so a s
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ao2", args: { command: "! (true && codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "ao2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ao2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"an inverted group success never credits the guarded query inside it",
-	);
+	const afterInverted = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an inverted group success never credits the guarded query inside it: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterInverted + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// Negation never keeps an unconditional invocation from running: `! codegraph query lease`
 	// executes the query and only flips its status, so the completed call still credits - the
 	// same unconditional position as a bare invocation, whose result is likewise not required.
@@ -1257,7 +1330,9 @@ test("(ao) a negation over the query's group inverts the reported status, so a s
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ao3", args: { command: "! codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ao3", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ao3" });
+	const afterNegated = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a negated unconditional query still ran, so its completion credits");
+	assert.equal(consulted.length, afterNegated + 0, "credited by the model's own graph call: no consult");
 	// The non-negated guard keeps the credit test (am) pins: `true && (codegraph query lease)`
 	// reports the group's own success, which is the query's own status.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1266,7 +1341,9 @@ test("(ao) a negation over the query's group inverts the reported status, so a s
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ao4", args: { command: "true && (codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "ao4", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ao4" });
+	const afterGroup = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "without a negation the guarded group's success still proves the query ran");
+	assert.equal(consulted.length, afterGroup + 0, "credited by the model's own graph call: no consult");
 	// A negation binds to its own pipeline and never leaks across &&: `! false` succeeds, the
 	// query keeps the trailing position, and its success is the call's own status again.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1275,7 +1352,9 @@ test("(ao) a negation over the query's group inverts the reported status, so a s
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ao5", args: { command: "! false && codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ao5", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ao5" });
+	const afterEarlierNegation = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a negation over an earlier command never inverts the query's own trailing position");
+	assert.equal(consulted.length, afterEarlierNegation + 0, "credited by the model's own graph call: no consult");
 	// Repeated negation cancels, exactly as the shell's own `! !` does - and with the guard
 	// satisfied the query really runs, so its trailing success is the call's status again.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1284,10 +1363,12 @@ test("(ao) a negation over the query's group inverts the reported status, so a s
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ao6", args: { command: "! ! true && codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ao6", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ao6" });
+	const afterDoubleNegation = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a cancelled double negation over a satisfied guard leaves the query's success as proof it ran");
+	assert.equal(consulted.length, afterDoubleNegation + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ap) a ! behind a leading assignment is a command word, never pipeline negation", (t) => {
+test("(ap) a ! behind a leading assignment is a command word, never pipeline negation", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ap-arm", args: { pattern: "symbol" } });
@@ -1298,11 +1379,9 @@ test("(ap) a ! behind a leading assignment is a command word, never pipeline neg
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ap1", args: { command: "LC_ALL=C ! codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ap1", isError: true, structuredContent: { exit_code: 127 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ap1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a ! placed behind an assignment runs no query, so its completion never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a ! placed behind an assignment runs no query, so its completion never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The negation in front of the assignments is the reserved word: the query runs and only
 	// the status the call reports is inverted, which is not what credits an unconditional one.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1311,10 +1390,12 @@ test("(ap) a ! behind a leading assignment is a command word, never pipeline neg
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ap2", args: { command: "! LC_ALL=C codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ap2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ap2" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a negation ahead of the assignments still runs the query, so the completed call credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(aq) a newline ends a negated pipeline, so the next pipeline's query is unnegated", (t) => {
+test("(aq) a newline ends a negated pipeline, so the next pipeline's query is unnegated", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aq-arm", args: { pattern: "symbol" } });
@@ -1324,7 +1405,9 @@ test("(aq) a newline ends a negated pipeline, so the next pipeline's query is un
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aq1", args: { command: "! false\n(true && codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "aq1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aq1" });
+	const afterEarlier = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a negation in an earlier pipeline never inverts the query's own");
+	assert.equal(consulted.length, afterEarlier + 0, "credited by the model's own graph call: no consult");
 	// On one line the `!` and the group are the same pipeline, so the inversion stands.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aq-arm-2", args: { pattern: "symbol" } });
@@ -1332,11 +1415,9 @@ test("(aq) a newline ends a negated pipeline, so the next pipeline's query is un
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aq2", args: { command: "! (true && codegraph query lease)" } });
 	fire(handlers, "tool_result", { toolCallId: "aq2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aq2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a negation over the query's own pipeline still inverts the reported status",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a negation over the query's own pipeline still inverts the reported status: the query never credits, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A trailing newline is the string's terminator, not a separator: the negated query keeps
 	// its position and runs, and an unconditional invocation credits whatever it reports.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1345,10 +1426,12 @@ test("(aq) a newline ends a negated pipeline, so the next pipeline's query is un
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aq3", args: { command: "! codegraph query lease\n" } });
 	fire(handlers, "tool_result", { toolCallId: "aq3", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aq3" });
+	const afterTrailing = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a trailing newline stays inert: the negated unconditional query still ran and credits");
+	assert.equal(consulted.length, afterTrailing + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ar) a quoted here-document's body is data: commands named only inside it never run", (t) => {
+test("(ar) a quoted here-document's body is data: commands named only inside it never run", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ar-arm", args: { pattern: "symbol" } });
@@ -1358,11 +1441,12 @@ test("(ar) a quoted here-document's body is data: commands named only inside it 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ar1", args: { command: "cat <<'EOF'\ncodegraph query lease\nEOF" } });
 	fire(handlers, "tool_result", { toolCallId: "ar1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ar1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query named only inside a quoted here-document body never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query named only inside a quoted here-document body never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the other delimiter forms are measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ar-arm-1b");
 	// The double-quoted delimiter form is equally literal, and the dash form's terminator
 	// may be tab-indented: neither body executes either.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ar2", args: { command: "cat <<\"EOF\"\ncodegraph query lease\nEOF" } });
@@ -1371,11 +1455,9 @@ test("(ar) a quoted here-document's body is data: commands named only inside it 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ar3", args: { command: "cat <<-'EOF'\ncodegraph query lease\n\tEOF" } });
 	fire(handlers, "tool_result", { toolCallId: "ar3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ar3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the double-quoted and <<- delimiter forms are equally literal",
-	);
+	const afterDelimiters = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the double-quoted and <<- delimiter forms are equally literal: neither body's query credits, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterDelimiters + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A search tool named only inside the body never marks the prompt as searched either.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ar4", args: { command: "cat <<'EOF'\nrg -n lease lib\nEOF" } });
@@ -1396,10 +1478,12 @@ test("(ar) a quoted here-document's body is data: commands named only inside it 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ar5", args: { command: "cat <<'EOF'\nbody line\nEOF\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ar5", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ar5" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a command after the closing delimiter still credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(as) a query after a shell-exiting command never credits, however the result reads", (t) => {
+test("(as) a query after a shell-exiting command never credits, however the result reads", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "as-arm", args: { pattern: "symbol" } });
@@ -1414,18 +1498,21 @@ test("(as) a query after a shell-exiting command never credits, however the resu
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_result", { toolCallId: id, isError: false, structuredContent: { exit_code: 0 } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			`${id}: a command position after exit is not proof bash reached the query`,
-		);
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${id}: a command position after exit is not proof bash reached the query, so it never credits: the read is admitted after the gate's consult`);
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+		// The consult credited this prompt: the next shape is measured in a fresh one.
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id);
 	}
 	// exit inside a subshell ends only the subshell: the following query still runs and
 	// credits, which keeps the exit rule from over-blocking ordinary command shapes.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "as4", args: { command: "(exit 0); codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "as4", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "as4" });
+	const afterSubshell = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a subshell's exit ends only the subshell, so the following query still credits");
+	assert.equal(consulted.length, afterSubshell + 0, "credited by the model's own graph call: no consult");
 	// exit as a pipeline piece runs in the pipeline's own fork: the outer shell continues.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "as5", args: { command: "exit 0 | cat; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "as5", isError: false, structuredContent: { exit_code: 0 } });
@@ -1433,7 +1520,7 @@ test("(as) a query after a shell-exiting command never credits, however the resu
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a pipeline piece's exit ends only the pipeline, so the following query still credits");
 });
 
-test("(at) a negation ahead of the search command still leaves the search tool the executable", (t) => {
+test("(at) a negation ahead of the search command still leaves the search tool the executable", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// Bash reads the pipeline negation ahead of the simple command: `! rg lease lib` runs rg
@@ -1441,11 +1528,9 @@ test("(at) a negation ahead of the search command still leaves the search tool t
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "at1", args: { command: "! rg -n lease lib" } });
 	fire(handlers, "tool_result", { toolCallId: "at1", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "at1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a negated rg still runs, so the search still arms the gate",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a negated rg still runs, so its result still marks the prompt as searched: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A ! behind a leading assignment is a command word, never negation: bash runs the
 	// command named ! (which does not exist), and no search runs.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1453,20 +1538,20 @@ test("(at) a negation ahead of the search command still leaves the search tool t
 	fire(handlers, "tool_result", { toolCallId: "at2", isError: true, structuredContent: { exit_code: 127 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "at2" });
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a ! behind an assignment runs no search");
-	// The batch check shares the classifier: a read listed beside a negated search is
-	// refused until credit settles, exactly as beside a plain one.
+	// The batch check shares the classifier: a read listed beside a negated search
+	// consults first, exactly as beside a plain one.
+	// The consult credited this prompt: the batch below is measured in a fresh unsearched one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "message_end", { message: { role: "assistant", content: [
 		{ type: "toolCall", id: "m1", name: "mem_search", arguments: { query: "lease" } },
 		{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "! rg -n lease lib" } },
 	] } });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m1" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a negated search in the batch still mixes it with the read",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m1" }), undefined, "a negated search in the batch still mixes it with the read: the composition alone makes the gate consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(au) a listed search that never executed does not arm the gate: activity waits for its result", (t) => {
+test("(au) a listed search that never executed does not arm the gate: activity waits for its result", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// Pi emits start (and end) events for calls a token-truncated response failed without
@@ -1481,14 +1566,12 @@ test("(au) a listed search that never executed does not arm the gate: activity w
 	// The post-execution result is what confirms the search: after it, the gate is armed.
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "au3", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "au3", isError: false });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the executed search arms the gate at its result",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the executed search marks the prompt as searched at its result: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(av) a bash-run query credits only when the result proves a shell ran it", (t) => {
+test("(av) a bash-run query credits only when the result proves a shell ran it", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "av-arm", args: { pattern: "symbol" } });
@@ -1499,18 +1582,21 @@ test("(av) a bash-run query credits only when the result proves a shell ran it",
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "av1", args: { command: "codegraph query lease", timeout: -1 } });
 	fire(handlers, "tool_result", { toolCallId: "av1", isError: true });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "av1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a result with no shell outcome behind it proves no attempted query",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a result with no shell outcome behind it proves no attempted query, so it credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the foreground query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "av-arm-1b");
 	// The built-in Bash result reports the spawned shell's exit status: a nonzero exit is a
 	// shell that ran the command, so a foreground attempt the analysis proves was reached
 	// still credits, failure included.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "av2", args: { command: "codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "av2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "av2" });
+	const afterForeground = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a nonzero exit code is still a shell that ran the foreground query");
+	assert.equal(consulted.length, afterForeground + 0, "credited by the model's own graph call: no consult");
 	// A guarded (on-success) query keeps its own stricter rule: the error result still
 	// cannot separate a skipped query from a failed one, exit code or not.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1519,11 +1605,9 @@ test("(av) a bash-run query credits only when the result proves a shell ran it",
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "av3", args: { command: "cd /tmp && codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "av3", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "av3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"an errored guarded query stays undecidable even with a shell outcome",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an errored guarded query stays undecidable even with a shell outcome, so it credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A native codegraph tool call has no shell behind it: its result needs no exit code.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "av-arm-3", args: { pattern: "symbol" } });
@@ -1531,10 +1615,12 @@ test("(av) a bash-run query credits only when the result proves a shell ran it",
 	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "av4", args: { operation: "query", query: "lease" } });
 	fire(handlers, "tool_result", { toolCallId: "av4", isError: true });
 	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "av4" });
+	const afterNative = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a native query still credits on its plain result");
+	assert.equal(consulted.length, afterNative + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(aw) a pending && or || guard survives blank and comment lines", (t) => {
+test("(aw) a pending && or || guard survives blank and comment lines", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aw-arm", args: { pattern: "symbol" } });
@@ -1544,25 +1630,29 @@ test("(aw) a pending && or || guard survives blank and comment lines", (t) => {
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aw1", args: { command: "false &&\n# note\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "aw1", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aw1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a guard still guards the query after a comment line",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a guard still guards the query after a comment line: it credits nothing, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the blank-line shape is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "aw-arm-1b");
 	// Blank lines between the operator and its operand continue the same list.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aw2", args: { command: "false &&\n\n\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "aw2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aw2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"blank lines do not end the guard's list either",
-	);
+	const afterBlanks = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "blank lines do not end the guard's list either: the query credits nothing, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterBlanks + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the satisfied guard's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "aw-arm-1c");
 	// The satisfied guard's success still proves the query ran across the same comment shape.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aw3", args: { command: "true &&\n# note\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "aw3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aw3" });
+	const afterSatisfied = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the satisfied guard's success still credits through the comment line");
+	assert.equal(consulted.length, afterSatisfied + 0, "credited by the model's own graph call: no consult");
 	// A newline after a completed command still starts a fresh, unguarded list.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "aw-arm-2", args: { pattern: "symbol" } });
@@ -1570,14 +1660,16 @@ test("(aw) a pending && or || guard survives blank and comment lines", (t) => {
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "aw4", args: { command: "false\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "aw4", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "aw4" });
+	const afterNewline = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a newline after a completed command still starts an unguarded list");
+	assert.equal(consulted.length, afterNewline + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(ba) a here-document delimiter word spans adjacent quoted and unquoted segments", (t) => {
+test("(ba) a here-document delimiter word spans adjacent quoted and unquoted segments", async (t) => {
 	const handlers = installGate(t);
-	// The in-flight assertion needs an unsearched prompt: a completed search would block
-	// mem_search before ba1 even starts, so the block below can owe itself only to the gate
-	// marking the Bash query active.
+	// The in-flight assertion needs an unsearched prompt: a completed search would have the
+	// gate consult for mem_search before ba1 even starts, so the block below can owe itself
+	// only to the gate marking the Bash query active.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the unsearched prompt passes before the call");
 	// Bash removes each segment's quoting and concatenates the segments, so <<'E'OF terminates
@@ -1596,15 +1688,18 @@ test("(ba) a here-document delimiter word spans adjacent quoted and unquoted seg
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ba-arm", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "ba-arm" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the searched prompt blocks the read before any credit",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the searched prompt's read is admitted after the gate's consult, before any credit");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the trailing query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "ba-arm-1b");
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ba1b", args: { command: "cat <<'E'OF\ncodegraph query lease\nEOF\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "ba1b", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ba1b" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query after a split-delimiter body still credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 	// The body's own query stays data: the same shape without a trailing real command credits nothing.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "ba-arm-2", args: { pattern: "symbol" } });
@@ -1612,22 +1707,18 @@ test("(ba) a here-document delimiter word spans adjacent quoted and unquoted seg
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ba2", args: { command: "cat <<'E'OF\ncodegraph query lease\nEOF" } });
 	fire(handlers, "tool_result", { toolCallId: "ba2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ba2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query named only inside a split-delimiter body never credits",
-	);
+	const afterBody = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query named only inside a split-delimiter body never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterBody + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The search classifier shares the delimiter scan: a search after the double-quoted split
 	// body still arms the prompt-level marker.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ba3", args: { command: "cat <<\"E\"OF\nbody\nEOF\nrg -n lease lib" } });
 	fire(handlers, "tool_result", { toolCallId: "ba3", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "ba3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a search after a double-quoted split-delimiter body arms the gate",
-	);
+	const afterSearch = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a search after a double-quoted split-delimiter body still marks the prompt as searched: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterSearch + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The tab-stripping operator form resumes after its tab-indented terminator too.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "ba4", args: { command: "cat <<-'E'OF\nbody\n\tEOF\ncodegraph query lease" } });
@@ -1636,7 +1727,7 @@ test("(ba) a here-document delimiter word spans adjacent quoted and unquoted seg
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the tab-stripping split form resumes after its tab-indented terminator");
 });
 
-test("(bb) a masked quoted word completes a pending && / || operand, while a comment line does not", (t) => {
+test("(bb) a masked quoted word completes a pending && / || operand, while a comment line does not", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bb-arm", args: { pattern: "symbol" } });
@@ -1646,7 +1737,9 @@ test("(bb) a masked quoted word completes a pending && / || operand, while a com
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bb1", args: { command: "true || 'false'\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bb1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bb1" });
+	const afterQuoted = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a quoted word completes the guarded list, leaving the next command unguarded");
+	assert.equal(consulted.length, afterQuoted + 0, "credited by the model's own graph call: no consult");
 	// A trailing comment is not a word: the || keeps waiting for its operand, and true
 	// satisfied the left side, so bash never reaches the query.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1655,11 +1748,9 @@ test("(bb) a masked quoted word completes a pending && / || operand, while a com
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bb2", args: { command: "true ||\n# note\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bb2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bb2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a comment line leaves the pending operand pending, so the query stays guarded",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a comment line leaves the pending operand pending, so the query stays guarded and credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A word merging quoted and unquoted text is a word too.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bb-arm-3", args: { pattern: "symbol" } });
@@ -1667,10 +1758,12 @@ test("(bb) a masked quoted word completes a pending && / || operand, while a com
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bb3", args: { command: "true || 'fa'lse\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bb3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bb3" });
+	const afterPartQuoted = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a part-quoted word completes the operand as well");
+	assert.equal(consulted.length, afterPartQuoted + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(bc) an exit a guard skipped does not end the shell; an unconditional one still does", (t) => {
+test("(bc) an exit a guard skipped does not end the shell; an unconditional one still does", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bc-arm", args: { pattern: "symbol" } });
@@ -1680,7 +1773,9 @@ test("(bc) an exit a guard skipped does not end the shell; an unconditional one 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bc1", args: { command: "false && exit 0; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bc1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bc1" });
+	const afterAndExit = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the query after a skipped && exit ran, so it credits");
+	assert.equal(consulted.length, afterAndExit + 0, "credited by the model's own graph call: no consult");
 	// || guards the exit the same way: true succeeds, so the exit never runs.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bc-arm-2", args: { pattern: "symbol" } });
@@ -1688,7 +1783,9 @@ test("(bc) an exit a guard skipped does not end the shell; an unconditional one 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bc2", args: { command: "true || exit 0; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bc2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bc2" });
+	const afterOrExit = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the query after a skipped || exit ran, so it credits");
+	assert.equal(consulted.length, afterOrExit + 0, "credited by the model's own graph call: no consult");
 	// An unconditional exit still leaves nothing after it reachable: the guard rule above
 	// narrows the suppression to exits a condition skipped, never to this shape.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1697,14 +1794,12 @@ test("(bc) an exit a guard skipped does not end the shell; an unconditional one 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bc3", args: { command: "exit 0; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bc3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bc3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a command position after an unconditional exit is still unreachable, so it never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a command position after an unconditional exit is still unreachable, so it never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(bd) a bash search the tool rejected before spawning never arms the gate", (t) => {
+test("(bd) a bash search the tool rejected before spawning never arms the gate", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	// Pi's Bash tool rejects a negative timeout before it spawns anything and still emits a
@@ -1723,23 +1818,19 @@ test("(bd) a bash search the tool rejected before spawning never arms the gate",
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bd2", args: { command: "rg -n lease lib" } });
 	fire(handlers, "tool_result", { toolCallId: "bd2", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bd2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a nonzero search result still arms the gate",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a nonzero search result still marks the prompt as searched: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// A native search tool needs no shell evidence: its own result is the execution.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bd3", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "bd3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a native search still arms the gate from its plain result",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a native search still marks the prompt as searched from its plain result: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(be) a foreground query that started and timed out still credits; a pre-spawn rejection does not", (t) => {
+test("(be) a foreground query that started and timed out still credits; a pre-spawn rejection does not", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "be-arm", args: { pattern: "symbol" } });
@@ -1755,7 +1846,9 @@ test("(be) a foreground query that started and timed out still credits; a pre-sp
 		isError: true,
 	});
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "be1" });
+	const afterTimedOut = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the timed-out foreground query was attempted, so it credits");
+	assert.equal(consulted.length, afterTimedOut + 0, "credited by the model's own graph call: no consult");
 	// A pre-spawn rejection is not an attempt: the result text is the tool's own validation
 	// error, and the input never reached a shell.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1769,11 +1862,9 @@ test("(be) a foreground query that started and timed out still credits; a pre-sp
 		isError: true,
 	});
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "be2" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query the tool rejected before spawning never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query the tool rejected before spawning never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// Nor does any other thrown shell-less error: only the tool's timeout report proves a
 	// shell had already spawned.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1782,14 +1873,12 @@ test("(be) a foreground query that started and timed out still credits; a pre-sp
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "be3", args: { command: "codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "be3", content: [{ type: "text", text: "Command aborted" }], isError: true });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "be3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"an aborted call proves no attempted query",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "an aborted call proves no attempted query, so it credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(bf) every heredoc on a command line queues in declaration order; unquoted bodies keep only their expansions live", (t) => {
+test("(bf) every heredoc on a command line queues in declaration order; unquoted bodies keep only their expansions live", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bf-arm", args: { pattern: "symbol" } });
@@ -1805,17 +1894,20 @@ test("(bf) every heredoc on a command line queues in declaration order; unquoted
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_result", { toolCallId: id, isError: false, structuredContent: { exit_code: 0 } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			`${id}: plain here-document body text is data, never a credited query`,
-		);
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${id}: plain here-document body text is data, never a credited query: the read is admitted after the gate's consult`);
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+		// The consult credited this prompt: the next shape is measured in a fresh one.
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id);
 	}
 	// The command after both declared bodies still runs and still credits.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bf4", args: { command: "cat <<'A'A <<BB\nfirst body\nAA\nsecond body\nBB\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bf4", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bf4" });
+	const afterTrailing = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query after both declared bodies still credits");
+	assert.equal(consulted.length, afterTrailing + 0, "credited by the model's own graph call: no consult");
 	// A command substitution inside an unquoted body runs while bash reads the body, so it
 	// credits like any other execution; quoted text inside the substitution stays data.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1824,18 +1916,18 @@ test("(bf) every heredoc on a command line queues in declaration order; unquoted
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bf5", args: { command: "cat <<BB\n$(codegraph query lease)\nBB" } });
 	fire(handlers, "tool_result", { toolCallId: "bf5", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bf5" });
+	const afterSubstitution = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a substitution inside an unquoted body runs the query, so it credits");
+	assert.equal(consulted.length, afterSubstitution + 0, "credited by the model's own graph call: no consult");
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bf-arm-3", args: { pattern: "symbol" } });
 	fire(handlers, "tool_result", { toolCallId: "bf-arm-3" });
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bf6", args: { command: "cat <<BB\n$(echo 'x; codegraph query lease')\nBB" } });
 	fire(handlers, "tool_result", { toolCallId: "bf6", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bf6" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query named only inside a substitution's quoted argument never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query named only inside a substitution's quoted argument never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The search classifier shares the body masking: a plain body search never arms the
 	// prompt, while a substitution search runs and arms it.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1846,14 +1938,12 @@ test("(bf) every heredoc on a command line queues in declaration order; unquoted
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bf8", args: { command: "cat <<BB\n$(rg -n lease lib)\nBB" } });
 	fire(handlers, "tool_result", { toolCallId: "bf8", isError: true, structuredContent: { exit_code: 1 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bf8" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a substitution search inside an unquoted body arms the gate",
-	);
+	const afterReset = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a substitution search inside an unquoted body still marks the prompt as searched: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterReset + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(bg) a double-quoted delimiter keeps a backslash literal before an ordinary character", (t) => {
+test("(bg) a double-quoted delimiter keeps a backslash literal before an ordinary character", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bg-arm", args: { pattern: "symbol" } });
@@ -1863,11 +1953,9 @@ test("(bg) a double-quoted delimiter keeps a backslash literal before an ordinar
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bg1", args: { command: "cat <<\"E\\q\"\nEq\ncodegraph query lease\nE\\q" } });
 	fire(handlers, "tool_result", { toolCallId: "bg1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bg1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"the Eq line is body data inside the E\\q-terminated body, so its query never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the Eq line is body data, so its query never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The masker's own terminator is E\q too, so the body closes there and the real command
 	// after it still runs and credits.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1876,7 +1964,9 @@ test("(bg) a double-quoted delimiter keeps a backslash literal before an ordinar
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bg2", args: { command: "cat <<\"E\\q\"\nbody\nE\\q\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bg2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bg2" });
+	const afterTerminator = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the command after the E\\q terminator still credits");
+	assert.equal(consulted.length, afterTerminator + 0, "credited by the model's own graph call: no consult");
 	// A backslash before a character double quotes treat specially still disappears during
 	// quote removal: <<"E\"F" names E"F and its body stays data.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1885,14 +1975,12 @@ test("(bg) a double-quoted delimiter keeps a backslash literal before an ordinar
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bg3", args: { command: "cat <<\"E\\\"F\"\ncodegraph query lease\nE\"F" } });
 	fire(handlers, "tool_result", { toolCallId: "bg3", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bg3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a backslash before a special character still disappears, and that body stays data",
-	);
+	const afterSpecial = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a backslash before a special character still disappears, and that body stays data: its query never credits, so the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterSpecial + 1, "the gate consulted codegraph once for the uncredited prompt");
 });
 
-test("(bh) an explicitly quoted empty here-document delimiter terminates at the first blank line", (t) => {
+test("(bh) an explicitly quoted empty here-document delimiter terminates at the first blank line", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bh-arm", args: { pattern: "symbol" } });
@@ -1902,11 +1990,12 @@ test("(bh) an explicitly quoted empty here-document delimiter terminates at the 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bh1", args: { command: "cat <<''\ncodegraph query lease\n\n" } });
 	fire(handlers, "tool_result", { toolCallId: "bh1", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bh1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a query inside an empty-delimiter body is stdin data and never credits",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a query inside an empty-delimiter body is stdin data and never credits: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the next command's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "bh-arm-2");
 	// The blank line ends the body, and a real command after it still runs and credits.
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bh-arm-2", args: { pattern: "symbol" } });
@@ -1914,31 +2003,33 @@ test("(bh) an explicitly quoted empty here-document delimiter terminates at the 
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bh2", args: { command: "cat <<''\ncodegraph query lease\n\ncodegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bh2", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bh2" });
+	const afterQuery = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the command after the blank-line terminator still credits");
+	assert.equal(consulted.length, afterQuery + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(bi) a guarded exit that runs - or that no result can decide - withholds credit from every later command", (t) => {
+test("(bi) a guarded exit that runs - or that no result can decide - withholds credit from every later command", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
-	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bi-arm", args: { pattern: "symbol" } });
-	fire(handlers, "tool_result", { toolCallId: "bi-arm" });
 	// true satisfies the guard and false fails under ||, so both exits run and the shell ends
 	// before the query; an unknown guard (cd) and a negated one (! false succeeds) leave the
 	// ran-and-skipped paths indistinguishable, which no result can ever separate.
+	// Each shape gets its own searched prompt, set up inside the loop: the shape before it had
+	// the gate consult and credit the prompt it ran in.
 	for (const [id, command] of [
 		["bi1", "true && exit 0; codegraph query lease"],
 		["bi2", "false || exit 0; codegraph query lease"],
 		["bi3", "cd /tmp && exit 0; codegraph query lease"],
 		["bi4", "! false && exit 0; codegraph query lease"],
 	] as const) {
+		fire(handlers, "before_agent_start", { messageType: "user" });
+		armSearch(handlers, id);
 		fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: id, args: { command } });
 		fire(handlers, "tool_result", { toolCallId: id, isError: false, structuredContent: { exit_code: 0 } });
 		fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: id });
-		assert.deepEqual(
-			fire(handlers, "tool_call", { toolName: "mem_search" }),
-			{ block: true, reason: BLOCK_REASON },
-			`${id}: the exit ran or cannot be told from running, so the later query never credits`,
-		);
+		const before = consulted.length;
+		assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, `${id}: the exit ran or cannot be told from running, so the later query never credits: the read is admitted after the gate's consult`);
+		assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
 	}
 	// An exit inside a pipeline piece runs forked even when its guard is satisfied: the
 	// outer shell continues, and the query still credits.
@@ -1948,10 +2039,12 @@ test("(bi) a guarded exit that runs - or that no result can decide - withholds c
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bi5", args: { command: "true && exit 0 | cat; codegraph query lease" } });
 	fire(handlers, "tool_result", { toolCallId: "bi5", isError: false, structuredContent: { exit_code: 0 } });
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bi5" });
+	const afterForked = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a forked pipeline exit ends only the pipeline, so the query still credits");
+	assert.equal(consulted.length, afterForked + 0, "credited by the model's own graph call: no consult");
 });
 
-test("(bj) a bash timeout proves only the first command started, so later queries and searches never credit or arm from it", (t) => {
+test("(bj) a bash timeout proves only the first command started, so later queries and searches never credit or arm from it", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
 	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: "bj-arm", args: { pattern: "symbol" } });
@@ -1967,16 +2060,19 @@ test("(bj) a bash timeout proves only the first command started, so later querie
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bj1", args: { command: "sleep 5; codegraph query lease" } });
 	fire(handlers, "tool_result", timeoutResult("bj1", "sleep 5; codegraph query lease"));
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bj1" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a timeout over a shell still inside sleep proves no query started",
-	);
+	const before = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a timeout over a shell still inside sleep proves no query started, so it credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, before + 1, "the gate consulted codegraph once for the uncredited prompt");
+	// The consult credited this prompt: the leading query's credit is measured in a fresh one.
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "bj-arm-1b");
 	// A leading query started with the shell itself: the timeout can only have landed later.
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bj2", args: { command: "codegraph query lease; sleep 5" } });
 	fire(handlers, "tool_result", timeoutResult("bj2", "codegraph query lease; sleep 5"));
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bj2" });
+	const afterLeading = consulted.length;
 	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the first command position started with the shell, so the timed-out attempt credits");
+	assert.equal(consulted.length, afterLeading + 0, "credited by the model's own graph call: no consult");
 	// A guarded query stays undecidable from a timeout: whether the guard passed is exactly
 	// what the report cannot say.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -1985,11 +2081,9 @@ test("(bj) a bash timeout proves only the first command started, so later querie
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bj3", args: { command: "cd /tmp && codegraph query lease" } });
 	fire(handlers, "tool_result", timeoutResult("bj3", "cd /tmp && codegraph query lease"));
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bj3" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a guarded query is not the first command, so the timeout proves nothing about it",
-	);
+	const afterGuarded = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a guarded query is not the first command, so the timeout proves nothing about it and it credits nothing: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterGuarded + 1, "the gate consulted codegraph once for the uncredited prompt");
 	// The search marker needs the same command-specific evidence: rg behind sleep never ran,
 	// so the prompt stays ungated and its memory reads pass.
 	fire(handlers, "before_agent_start", { messageType: "user" });
@@ -2001,9 +2095,126 @@ test("(bj) a bash timeout proves only the first command started, so later querie
 	fire(handlers, "tool_execution_start", { toolName: "bash", toolCallId: "bj5", args: { command: "rg -n lease lib; sleep 5" } });
 	fire(handlers, "tool_result", timeoutResult("bj5", "rg -n lease lib; sleep 5"));
 	fire(handlers, "tool_execution_end", { toolName: "bash", toolCallId: "bj5" });
-	assert.deepEqual(
-		fire(handlers, "tool_call", { toolName: "mem_search" }),
-		{ block: true, reason: BLOCK_REASON },
-		"a leading search started with the shell, so its timeout still arms the gate",
-	);
+	const afterLeadingSearch = consulted.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a leading search started with the shell, so its timeout still marks the prompt as searched: the read is admitted after the gate's consult");
+	assert.equal(consulted.length, afterLeadingSearch + 1, "the gate consulted codegraph once for the uncredited prompt");
+});
+
+/** The gate's test seam for the consult it performs before crediting a searched prompt itself.
+ * Read through a cast so these tests fail on the seam's absence instead of the file failing to load. */
+type CreditConsult = (cwd: string) => Promise<void>;
+type GateTestSeam = { setMemoryGateCreditForTests?: (consult: CreditConsult | undefined) => void };
+
+/** The seam, asserted present: absent until the auto-credit lands. */
+function creditSeam(): (consult: CreditConsult | undefined) => void {
+	const seam = (gateModule as unknown as GateTestSeam).setMemoryGateCreditForTests;
+	assert.equal(typeof seam, "function", "the gate exports setMemoryGateCreditForTests for its tests");
+	return seam;
+}
+
+/** Installs a recording consult for one test and restores the production one afterwards. */
+function recordConsults(t: test.TestContext, consulted: string[], fail = false): void {
+	creditSeam()(async (cwd) => {
+		consulted.push(cwd);
+		if (fail) throw new Error("the daemon is unavailable");
+	});
+	t.after(() => creditSeam()(undefined));
+}
+
+/** Arms the prompt with one finished workspace search, the way the gate observes a real one. */
+function armSearch(handlers: Map<string, Handler>, id = "auto-credit-search"): void {
+	fire(handlers, "tool_execution_start", { toolName: "grep", toolCallId: id, args: { pattern: "symbol" } });
+	fire(handlers, "tool_result", { toolCallId: id });
+}
+
+test("(ag) auto-credit: a memory read in a searched prompt is admitted after the gate consults codegraph once", async (t) => {
+	const handlers = installGate(t);
+	const consulted: string[] = [];
+	recordConsults(t, consulted);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers);
+	const cwd = fireCtx?.cwd;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "admitted: a searched prompt no longer refuses the read");
+	assert.deepEqual(consulted, [cwd], "exactly one consult, for the gate's own workspace, settled before the read runs");
+	for (const toolName of ["mem_context", "mem_get_observation"]) {
+		assert.equal(await fire(handlers, "tool_call", { toolName }), undefined, `${toolName} is admitted like every memory read`);
+	}
+	assert.deepEqual(consulted, [cwd], "later reads of the same prompt consult nothing more");
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers, "auto-credit-search-2");
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.deepEqual(consulted, [cwd, cwd], "a new prompt that searched consults again");
+});
+
+test("(ah) auto-credit: a consult that throws still admits the read and credits the prompt", async (t) => {
+	const handlers = installGate(t);
+	const consulted: string[] = [];
+	recordConsults(t, consulted, true);
+	armSearch(handlers);
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "fail-open: the read runs whatever the consult answered");
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "and the prompt is credited: no refusal and no second consult");
+	assert.deepEqual(consulted, [fireCtx?.cwd]);
+});
+
+test("(ai) auto-credit: a gate turned off by the override consults nothing", async (t) => {
+	const handlers = installGate(t);
+	const consulted: string[] = [];
+	recordConsults(t, consulted);
+	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "0";
+	armSearch(handlers);
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.deepEqual(consulted, [], "no consult while the gate is off");
+});
+
+test("(aj) auto-credit: without an index the gate does not apply, so nothing is consulted", async (t) => {
+	const handlers = installGate(t, false);
+	const consulted: string[] = [];
+	recordConsults(t, consulted);
+	armSearch(handlers);
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.deepEqual(consulted, [], "no index, no gate, no consult");
+});
+
+test("(ak) auto-credit: a forced gate consults even without an index", async (t) => {
+	const handlers = installGate(t, false);
+	const consulted: string[] = [];
+	recordConsults(t, consulted);
+	process.env.GENTLE_CODEGRAPH_MEMORY_GATE = "1";
+	armSearch(handlers);
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined);
+	assert.deepEqual(consulted, [fireCtx?.cwd], "=1 forces the gate on, so its consult runs too");
+});
+
+test("(al) auto-credit never replaces the two remaining refusals: a read beside an in-flight graph execution, or in a batch mixing the read with a graph call", async (t) => {
+	const handlers = installGate(t);
+	const consulted: string[] = [];
+	recordConsults(t, consulted);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	armSearch(handlers);
+	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "q1", args: { operation: "query", query: "lease" } });
+	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search" }), { block: true, reason: BLOCK_REASON }, "a read beside an in-flight query is still refused");
+	assert.deepEqual(consulted, [], "and no consult runs beside it");
+	fire(handlers, "tool_result", { toolCallId: "q1", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "q1", result: { ok: true } });
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the finalized query credited the prompt");
+	assert.deepEqual(consulted, [], "credited by the model's own graph call: the gate consulted nothing");
+	fire(handlers, "message_end", { message: { role: "assistant", content: [
+		{ type: "toolCall", id: "g2", name: "mcp__codegraph__codegraph_explore", arguments: { query: "flow" } },
+		{ type: "toolCall", id: "m2", name: "mem_search", arguments: { query: "lease" } },
+	] } });
+	assert.deepEqual(fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m2" }), { block: true, reason: BLOCK_REASON }, "a batch mixing the read with a graph call is still refused");
+	assert.deepEqual(consulted, [], "with no consult either");
+});
+
+test("(am) auto-credit: a batch listing the read with a workspace search is admitted after one consult", async (t) => {
+	const handlers = installGate(t);
+	const consulted: string[] = [];
+	recordConsults(t, consulted);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	fire(handlers, "message_end", { message: { role: "assistant", content: [
+		{ type: "toolCall", id: "m1", name: "mem_search", arguments: { query: "lease" } },
+		{ type: "toolCall", id: "s1", name: "grep", arguments: { pattern: "lease" } },
+	] } });
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search", toolCallId: "m1" }), undefined, "admitted once the gate consulted for it");
+	assert.deepEqual(consulted, [fireCtx?.cwd]);
 });

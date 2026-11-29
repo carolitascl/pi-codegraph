@@ -1704,8 +1704,10 @@ export const START_NOTICE_DELAY_MS = 250;
  * a live, serving daemon refreshes nothing: the daemon's watcher keeps the index fresh by
  * itself, its answered health probe opens the freshness window, and the search proceeds straight
  * to the query.
+ * `opts.silent` suppresses the two failure notices: a caller that credits a prompt quietly (the
+ * memory gate's consult) asks for no UI line.
  */
-export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: SearchSyncInput["run"] = runCodegraph, opts?: { indexed?: boolean; registryDir?: string; sleep?: (ms: number) => Promise<void> }): Promise<boolean> {
+export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: SearchSyncInput["run"] = runCodegraph, opts?: { indexed?: boolean; registryDir?: string; sleep?: (ms: number) => Promise<void>; silent?: boolean }): Promise<boolean> {
 	if (process.env[CHILD_ENV] === "1") return false;
 	// Nothing to refresh without an index: an unindexed workspace must not spawn a doomed
 	// sync CLI call (plus failure notices) every query — the on-demand bring-up before this
@@ -1762,13 +1764,13 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 			run: observedRun,
 			onFailed: (stage, failure) => {
 				failed = true;
-				if (!ctx.hasUI) return;
+				if (!ctx.hasUI || opts?.silent) return;
 				const notice = codegraphSyncFailureNotice(cwd, stage, failure);
 				ctx.ui.notify(notice.text, notice.level);
 			},
 			onError: (reason) => {
 				failed = true;
-				if (!ctx.hasUI) return;
+				if (!ctx.hasUI || opts?.silent) return;
 				ctx.ui.notify(`CodeGraph refresh failed in ${cwd}: ${reason}`, "warning");
 			},
 		});
@@ -1787,6 +1789,28 @@ export async function awaitSearchSync(cwd: string, ctx: ExtensionContext, run: S
 		searchSyncOutcome.delete(cwd);
 	}
 	return true;
+}
+
+/** How long the memory gate's own consult may take on its daemon leg: an idle daemon answers a
+ * minimal explore in about 75 ms locally, so the bound only keeps a wedged one from holding the
+ * read - and the gate credits the prompt whichever way the consult settles. */
+const MEMORY_GATE_CONSULT_TIMEOUT_MS = 5_000;
+
+/**
+ * The codegraph-first gate's own consult before a persistent-memory read: the index refresh the
+ * first query of a prompt runs (awaitSearchSync: nothing without an index or inside the
+ * freshness window, a join of a refresh already in flight), then one minimal explore through the
+ * daemon, bounded. Silent: the model never asked for this call, so no notice reaches the UI.
+ * Never throws: the gate credits the prompt and admits the read whatever happens here, exactly
+ * as a failed or unavailable query or explore would.
+ */
+export async function consultCodegraphForMemoryGate(cwd: string, ctx: ExtensionContext, opts?: { run?: SearchSyncInput["run"]; explore?: DaemonExplore; timeoutMs?: number }): Promise<void> {
+	try {
+		await awaitSearchSync(cwd, ctx, opts?.run ?? runCodegraph, { silent: true });
+		await (opts?.explore ?? queryViaDaemon)(cwd, { operation: "explore", query: "codegraph" }, opts?.timeoutMs ?? MEMORY_GATE_CONSULT_TIMEOUT_MS);
+	} catch {
+		/* fail-open: the read is admitted and the prompt credited regardless */
+	}
 }
 
 /** The on-demand bring-up of a workspace's missing index: the readiness pass's verdict, plus the

@@ -28,6 +28,7 @@ import codeGraphTools, {
 	isWorkspaceProjectRoot,
 	rebuildTargetDirForTest,
 	awaitSearchSync,
+	consultCodegraphForMemoryGate,
 	warmNotice,
 	indexStartNotice,
 	reindexDeferredNotice,
@@ -5361,4 +5362,44 @@ test("(t10a) a delayed start notice drops its line on a stale session ctx instea
 	sessionStart({ reason: "startup" }, stale);
 	await new Promise((resolve) => setTimeout(resolve, START_NOTICE_DELAY_MS + 250));
 	assert.deepEqual(crashes, [], "a stale ctx drops its notice instead of crashing the process");
+});
+
+test("consultCodegraphForMemoryGate: the memory gate's consult is one refresh then one minimal explore, and a failing explore never throws", async (t) => {
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	const explores: Array<{ cwd: string; parameters: unknown; timeoutMs: number }> = [];
+	const explore: DaemonExplore = async (at, parameters, timeoutMs) => {
+		explores.push({ cwd: at, parameters: { ...parameters }, timeoutMs });
+		return undefined;
+	};
+	// An unindexed workspace refreshes nothing, so the consult's only observable step is the explore.
+	await consultCodegraphForMemoryGate(cwd, { cwd } as ExtensionContext, { explore });
+	assert.deepEqual(explores, [{ cwd, parameters: { operation: "explore", query: "codegraph" }, timeoutMs: 5_000 }], "one minimal explore, bounded, for the gate's workspace");
+	explores.length = 0;
+	await consultCodegraphForMemoryGate(cwd, { cwd } as ExtensionContext, { explore: async () => {
+		throw new Error("daemon unavailable");
+	} });
+	assert.deepEqual(explores, [], "a rejected explore settles the consult without throwing");
+});
+
+test("consultCodegraphForMemoryGate: a failing refresh reaches no UI, unlike the tool's own refresh", async (t) => {
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
+	const notices: Array<{ text: string; level: string }> = [];
+	const ctx = {
+		cwd,
+		hasUI: true,
+		ui: { notify: (text: string, level: string) => notices.push({ text, level }) },
+	} as unknown as ExtensionContext;
+	let syncs = 0;
+	await consultCodegraphForMemoryGate(cwd, ctx, {
+		run: async () => {
+			syncs += 1;
+			throw new Error("boom: refresh exploded");
+		},
+		explore: async () => undefined,
+	});
+	assert.equal(syncs, 1, "the refresh ran once for the indexed workspace");
+	assert.deepEqual(notices, [], "silent: the consult asks for no UI line");
 });

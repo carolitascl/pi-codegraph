@@ -1,20 +1,40 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { consultCodegraphForMemoryGate } from "./codegraph-tools.ts";
 import { indexState } from "../lib/codegraph-lease.ts";
 
 /**
- * The persistent-memory reads the AGENTS.md Memory ordering rule gates: in a prompt that has
- * searched the workspace they may run only after a codegraph query or explore has finalized in
- * the same user prompt, and no read may interleave a graph execution - one in flight, or
- * listed in the read's own turn's batch.
+ * The persistent-memory reads the AGENTS.md Memory ordering rule gates: no read may interleave
+ * a graph execution - one in flight, or listed in the read's own turn's batch - and in a prompt
+ * that has searched the workspace the graph comes first. The gate itself makes that order hold:
+ * a read that arrives before any query or explore of the prompt credited it is admitted only
+ * after the gate consults codegraph once (an index refresh and a minimal explore), so a read is
+ * never refused for a missing credit, and the consult is never repeated within the prompt.
  */
 const MEMORY_READ_TOOLS = new Set(["mem_context", "mem_search", "mem_get_observation"]);
 
-/** The exact reason a gated persistent-memory read is blocked with. */
+/** The exact reason a gated persistent-memory read is blocked with: the two cases the gate's
+ * own consult cannot cover, because a graph execution is already underway or listed beside the
+ * read. */
 const BLOCK_REASON =
-	"codegraph-first gate: persistent-memory reads come after codegraph (AGENTS.md Memory ordering): a read is blocked while a codegraph query or explore is in flight, when the same turn's tool batch also lists one or a not-yet-credited workspace search, and, once the prompt has searched the workspace, until a query or explore finalizes in the same user prompt. Call codegraph first - a failed or unavailable attempt also counts - then retry this memory read; a memory-only prompt is never gated.";
+	"codegraph-first gate: persistent-memory reads come after codegraph (AGENTS.md Memory ordering): a read is blocked while a codegraph query or explore is in flight, or when the same turn's tool batch also lists a graph execution. Issue the read in its own batch after that call finalizes; a prompt that searched the workspace needs no credit from the model - the gate consults codegraph itself before the first read; a memory-only prompt is never gated.";
 
 /** The environment override for the gate's workspace scoping: "1" forces it on, "0" off. */
 const MEMORY_GATE_OVERRIDE = "GENTLE_CODEGRAPH_MEMORY_GATE";
+
+/** The consult the gate performs before it credits a searched prompt itself. */
+export type MemoryGateCredit = (cwd: string, ctx: unknown) => Promise<void>;
+
+/** The production consult: the codegraph tool's own index refresh and a minimal explore,
+ * silent and fail-open. */
+const productionCreditConsult: MemoryGateCredit = (cwd, ctx) => consultCodegraphForMemoryGate(cwd, ctx as ExtensionContext);
+
+/** The consult in use: the production one, or the one a test installed. */
+let creditConsult: MemoryGateCredit = productionCreditConsult;
+
+/** Replaces the consult for a test; `undefined` restores the production one. */
+export function setMemoryGateCreditForTests(consult: MemoryGateCredit | undefined): void {
+	creditConsult = consult ?? productionCreditConsult;
+}
 
 /**
  * Replaces every quoted span, escape, comment, and here-document body of a bash command
@@ -981,20 +1001,27 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 		}
 	});
 
-	// The gate itself: in a workspace the gate applies to, block persistent-memory reads while
-	// a graph execution is still active, when the turn's own batch mixes the read with a graph
-	// query or explore, and — once the prompt has searched the workspace, or while a batch of
-	// its searches is being admitted — until the codegraph-first window is credited; every
-	// guard failure (throwing payload, malformed toolName, missing workspace) allows the call
-	// rather than breaking it.
+	// The gate itself: in a workspace the gate applies to, a persistent-memory read is refused
+	// only beside a graph execution - one in flight, or listed in the read's own turn's batch.
+	// A read in a prompt that searched and holds no credit yet is admitted after the gate's own
+	// consult, which credits the prompt from then on: the handler answers with the consult's
+	// promise, so Pi admits the read only once it settled - whatever it answered, exactly as a
+	// failed or unavailable query would have. Every guard failure (throwing payload, malformed
+	// toolName, missing workspace) allows the call rather than breaking it.
 	pi.on?.("tool_call", (event, ctx) => {
 		try {
 			const toolName = (event as { toolName?: unknown } | undefined | null)?.toolName;
 			const cwd = (ctx as { cwd?: unknown } | undefined | null)?.cwd;
-			if (typeof toolName === "string" && MEMORY_READ_TOOLS.has(toolName) && gateApplies(cwd) && (activeGraphExecutions.size > 0 || batchMixesMemoryWithGraph || ((batchMixesMemoryWithSearch || searchActivity) && !credited))) {
-				return { block: true, reason: BLOCK_REASON };
-			}
-			return undefined;
+			if (typeof toolName !== "string" || !MEMORY_READ_TOOLS.has(toolName) || !gateApplies(cwd)) return undefined;
+			if (activeGraphExecutions.size > 0 || batchMixesMemoryWithGraph) return { block: true, reason: BLOCK_REASON };
+			if (credited || !(batchMixesMemoryWithSearch || searchActivity)) return undefined;
+			// Auto-credit: the prompt is credited from here on, before the consult settles, so a
+			// sibling read of the same batch consults nothing more and nothing waits twice.
+			credited = true;
+			return Promise.resolve(creditConsult(typeof cwd === "string" ? cwd : "", ctx)).then(
+				() => undefined,
+				() => undefined,
+			);
 		} catch {
 			return undefined;
 		}
