@@ -8,3 +8,4 @@ tmp
 *.lock
 .atl
 *.ffs_db
+docs

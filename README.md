@@ -1,6 +1,6 @@
 # pi-codegraph
 
-Standalone local Pi package: the CodeGraph runtime, the `codegraph` tool and the codegraph-first gates.
+Extension for `gentle-shell` to improve Codegraph use
 
 ## Install (local)
 
