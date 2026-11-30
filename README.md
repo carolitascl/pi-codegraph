@@ -2,10 +2,10 @@
 
 Pi extension package: the CodeGraph runtime, the `codegraph` tool and the codegraph-first gates, wired into both agent homes — Pi (`~/.pi/agent`) and gentle-shell (`~/.gentle-shell/agent`).
 
-## Install (local)
+## Install
 
-- Add clone directory to `packages` in `~/.pi/agent/settings.json` and `~/.gentle-shell/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
-- The Pi host package is a peer dependency and is never bundled; Pi supplies it at load time.
+- Install from GitHub with `pi install git:github.com/carolitascl/pi-codegraph`.
+- As an alternative add clone directory to `packages` in `~/.pi/agent/settings.json` and `~/.gentle-shell/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
 
 ## Layout
 
