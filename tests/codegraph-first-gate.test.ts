@@ -2219,18 +2219,37 @@ test("(bq) auto-credit: a batch listing the read with a workspace search is admi
 	assert.deepEqual(consulted, [fireCtx?.cwd]);
 });
 
-test("(br) search-first: the prompt's first workspace search is admitted only after the gate consulted once; later searches and reads run at once", async (t) => {
+test("(br) search-first: every workspace search is admitted only after the gate consulted once; a graph run of the model's own covers the search that follows it", async (t) => {
 	const handlers = installGate(t);
 	fire(handlers, "before_agent_start", { messageType: "user" });
-	const first = fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s1", input: { pattern: "lease" } });
-	assert.ok(first instanceof Promise, "the first search waits on the gate's consult");
-	assert.equal(await first, undefined, "admitted once the consult settled: searches are never blocked");
-	assert.deepEqual(consulted, [fireCtx?.cwd], "one consult before the first search");
-	assert.equal(fire(handlers, "tool_call", { toolName: "find", toolCallId: "s2", input: { pattern: "*.ts" } }), undefined, "a later search runs at once");
-	assert.equal(fire(handlers, "tool_call", { toolName: "ls", toolCallId: "s3", input: {} }), undefined);
-	assert.deepEqual(consulted, [fireCtx?.cwd], "no second consult");
-	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "a memory read after the credited search runs with no consult of its own");
-	assert.deepEqual(consulted, [fireCtx?.cwd]);
+	const searches: Array<[string, string, Record<string, unknown>]> = [
+		["grep", "s1", { pattern: "lease" }],
+		["find", "s2", { pattern: "*.ts" }],
+		["ls", "s3", {}],
+	];
+	for (const [toolName, toolCallId, input] of searches) {
+		const before = consulted.length;
+		const admitted = fire(handlers, "tool_call", { toolName, toolCallId, input });
+		assert.ok(admitted instanceof Promise, toolName + ": the search waits on the gate's consult");
+		assert.equal(await admitted, undefined, toolName + ": admitted once the consult settled - searches are never blocked");
+		assert.equal(consulted.length, before + 1, toolName + ": the gate consulted once more, so codegraph ran before this search");
+	}
+	const afterSearches = consulted.length;
+	assert.equal(fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the credited prompt's memory read runs with no consult of its own");
+	assert.equal(consulted.length, afterSearches + 0, "no consult for the read");
+	// A query of the model's own covers the search that follows it: that search runs at once.
+	fire(handlers, "tool_execution_start", { toolName: "codegraph", toolCallId: "q1", args: { operation: "query", query: "lease" } });
+	fire(handlers, "tool_result", { toolCallId: "q1", isError: false });
+	fire(handlers, "tool_execution_end", { toolName: "codegraph", toolCallId: "q1" });
+	const covered = consulted.length;
+	assert.equal(fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s4", input: { pattern: "lease" } }), undefined, "the finalized query covers this search: no consult of its own");
+	assert.equal(consulted.length, covered + 0, "no consult after the model's own graph run");
+	// That search spent the reuse: the next search consults again.
+	const spent = consulted.length;
+	const next = fire(handlers, "tool_call", { toolName: "grep", toolCallId: "s5", input: { pattern: "lease" } });
+	assert.ok(next instanceof Promise, "the reuse covers exactly one search");
+	assert.equal(await next, undefined);
+	assert.equal(consulted.length, spent + 1, "the following search consults again: codegraph runs before every search");
 });
 
 test("(bs) search-first: a bash search command consults before it runs; a bash command that is no search consults nothing", async (t) => {
@@ -2272,4 +2291,40 @@ test("(bv) search-first: without an index a search consults nothing; a forced ga
 	assert.ok(forced instanceof Promise, "=1 forces the gate on: the search waits on the consult");
 	assert.equal(await forced, undefined);
 	assert.deepEqual(consulted, [fireCtx?.cwd], "one consult");
+});
+
+test("(bw) search-first: a consult that throws still admits the search and credits the prompt", async (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	const local: string[] = [];
+	creditSeam()(async (cwd) => {
+		local.push(cwd);
+		throw new Error("the daemon is down");
+	});
+	t.after(() => creditSeam()(undefined));
+	const admitted = fire(handlers, "tool_call", { toolName: "grep", toolCallId: "w1", input: { pattern: "lease" } });
+	assert.ok(admitted instanceof Promise, "the search waits on the consult even when it will throw");
+	assert.equal(await admitted, undefined, "fail-open: the search runs whatever the consult answered");
+	assert.equal(local.length, 1, "one consult was attempted before the search");
+	const before = local.length;
+	assert.equal(await fire(handlers, "tool_call", { toolName: "mem_search" }), undefined, "the failed consult still credited the prompt: the read passes");
+	assert.equal(local.length, before, "no second consult for the read");
+});
+
+test("(bx) search-first: one consult covers the searches admitted beside it in the same batch", async (t) => {
+	const handlers = installGate(t);
+	fire(handlers, "before_agent_start", { messageType: "user" });
+	const greps = fire(handlers, "tool_call", { toolName: "grep", toolCallId: "x1", input: { pattern: "lease" } });
+	const finds = fire(handlers, "tool_call", { toolName: "find", toolCallId: "x2", input: { pattern: "*.ts" } });
+	assert.ok(greps instanceof Promise, "the first search waits on the consult");
+	assert.ok(finds instanceof Promise, "the batch sibling shares that consult");
+	assert.equal(await greps, undefined);
+	assert.equal(await finds, undefined);
+	assert.deepEqual(consulted, [fireCtx?.cwd], "exactly one consult covers the batch");
+	// The shared consult is spent by that batch: a search arriving after it settled consults
+	// again, so codegraph still runs before every later search.
+	const later = fire(handlers, "tool_call", { toolName: "ls", toolCallId: "x3", input: {} });
+	assert.ok(later instanceof Promise, "a later search starts its own consult");
+	assert.equal(await later, undefined);
+	assert.deepEqual(consulted, [fireCtx?.cwd, fireCtx?.cwd], "two consults for two batches");
 });

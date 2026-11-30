@@ -752,6 +752,16 @@ function bashAttemptEvidence(event: unknown): "completed" | "timeout" | "none" {
 export default function codegraphFirstGate(pi: ExtensionAPI): void {
 	// Credit lives in this activation only and expires with every user prompt.
 	let credited = false;
+
+	// Whether a finalized query or explore of the model's own still covers the workspace
+	// search that follows it: that search runs at once, while every other search - and the
+	// one after the covered search, which spends the reuse - waits for the gate's own
+	// consult, so codegraph runs before every symbol search, never only before the first.
+	let searchCredit = false;
+	// The consult a search of this prompt is waiting on, shared with the searches admitted
+	// beside it in the same batch: one consult covers that batch, and a search arriving
+	// after it settled starts its own.
+	let searchConsult: Promise<undefined> | undefined;
 	// Whether this prompt has searched the workspace: a grep, find or ls tool call, or a bash
 	// command running a search tool in an executable command position, confirmed by its
 	// post-execution result. The gate bites memory reads only in such prompts.
@@ -784,6 +794,13 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 	// batch's calls before running any of them, so the search cannot arm the gate in time and
 	// the batch composition itself must refuse the read until credit settles.
 	let batchMixesMemoryWithSearch = false;
+
+	/** The model's own finalized query or explore: it credits memory reads, and it covers the
+	 * workspace search that follows it - exactly one, which spends the reuse. */
+	const creditPrompt = (): void => {
+		credited = true;
+		searchCredit = true;
+	};
 	/** codegraph tool calls count for the window: the session tool and the MCP proxy surface. */
 	const isGraphToolName = (toolName: unknown): boolean =>
 		toolName === "codegraph" || (typeof toolName === "string" && toolName.startsWith("mcp__codegraph__"));
@@ -851,6 +868,8 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 	// not per LLM turn, so credit earned in one turn of a request survives into its later turns.
 	pi.on?.("before_agent_start", () => {
 		credited = false;
+		searchCredit = false;
+		searchConsult = undefined;
 		searchActivity = false;
 		batchMixesMemoryWithGraph = false;
 		batchMixesMemoryWithSearch = false;
@@ -872,6 +891,8 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 			const role = (event as { message?: { role?: unknown } | undefined | null } | undefined | null)?.message?.role;
 			if (role === "user") {
 				credited = false;
+				searchCredit = false;
+				searchConsult = undefined;
 				searchActivity = false;
 				batchMixesMemoryWithGraph = false;
 				batchMixesMemoryWithSearch = false;
@@ -972,13 +993,13 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 				// command position, whose start nothing can precede, and for no other. A native
 				// call needs no shell behind it.
 				if (!pending.fromBash) {
-					credited = true;
+					creditPrompt();
 				} else {
 					const evidence = bashAttemptEvidence(event);
 					if (evidence === "completed") {
-						if (!(pending.credit === "on-success" && (event as { isError?: unknown }).isError === true)) credited = true;
+						if (!(pending.credit === "on-success" && (event as { isError?: unknown }).isError === true)) creditPrompt();
 					} else if (evidence === "timeout" && pending.leading && pending.credit === "always") {
-						credited = true;
+						creditPrompt();
 					}
 				}
 			}
@@ -1030,10 +1051,26 @@ export default function codegraphFirstGate(pi: ExtensionAPI): void {
 				if (credited || !(batchMixesMemoryWithSearch || searchActivity)) return undefined;
 				return autoCredit();
 			}
-			// Codegraph first for searches too: the prompt's first workspace search runs only after
-			// the gate's consult, so the graph is consulted before anything else the prompt does.
+			// Codegraph first for every workspace search: each one is admitted only after the graph
+			// ran - a finalized query or explore of the model's own covers exactly the search that
+			// follows it, and every other search waits for the gate's own consult, so no symbol
+			// search ever runs ahead of codegraph.
 			const input = (event as { input?: unknown } | undefined | null)?.input ?? (event as { args?: unknown } | undefined | null)?.args;
-			if (!credited && activeGraphExecutions.size === 0 && isWorkspaceSearchCall(toolName, input)) return autoCredit();
+			if (activeGraphExecutions.size === 0 && isWorkspaceSearchCall(toolName, input)) {
+				// A graph execution in flight already runs codegraph ahead of this search.
+				if (searchCredit) {
+					searchCredit = false;
+					return undefined;
+				}
+				// One consult covers the searches admitted beside it in the same batch.
+				if (searchConsult !== undefined) return searchConsult;
+				let consult: Promise<undefined> | undefined;
+				consult = autoCredit().finally(() => {
+					if (searchConsult === consult) searchConsult = undefined;
+				});
+				searchConsult = consult;
+				return consult;
+			}
 			return undefined;
 		} catch {
 			return undefined;
