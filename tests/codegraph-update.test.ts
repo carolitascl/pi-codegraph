@@ -450,6 +450,46 @@ test("runCodegraphUpdateCheck: a stale bun-global binary updates in bun's form a
 	assert.deepEqual(calls.map((call) => call.command), ["codegraph", "npm", "which", "bun", "codegraph"], "the verify probe re-reads the binary after the update");
 	assert.deepEqual(calls[3]?.args, ["update", "-g", CODEGRAPH_PACKAGE, "--latest"], "bun updates in its own form");
 });
+test("latestCodegraphVersion: a fresh lookup ignores the CLI's cache record for the same window", async () => {
+	clearCodegraphUpdateCaches();
+	const home = mkdtempSync(join(tmpdir(), "codegraph-update-fresh-home-"));
+	try {
+		writeUpdateCheckCache(home, Date.now(), "v1.6.4");
+		const { exec, calls } = execByFirstArg({ npm: () => ok("1.6.5\n") });
+		assert.equal(await latestCodegraphVersion(exec, "darwin", home), "1.6.4", "an ordinary lookup answers from the young cache");
+		assert.equal(calls.length, 0, "and pays no registry round trip");
+		clearCodegraphUpdateCaches();
+		assert.equal(await latestCodegraphVersion(exec, "darwin", home, { fresh: true }), "1.6.5", "a fresh lookup asks the registry even while the cache is young");
+		assert.equal(calls.filter((call) => call.command === "npm").length, 1);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		clearCodegraphUpdateCaches();
+	}
+});
+
+test("runCodegraphUpdateCheck: a young cache record never hides a newer release from the session start", async () => {
+	clearCodegraphUpdateCaches();
+	const home = mkdtempSync(join(tmpdir(), "codegraph-update-fresh-check-"));
+	try {
+		writeUpdateCheckCache(home, Date.now(), "v1.6.4");
+		let binary = "codegraph 1.6.4\n";
+		const { exec, calls } = execByFirstArg({
+			codegraph: () => ok(binary),
+			npm: (args) => (args[0] === "view" ? ok("1.6.5\n") : undefined),
+			which: () => ok(`${home}/.bun/bin/codegraph\n`),
+			bun: () => {
+				binary = "codegraph 1.6.5\n";
+				return ok("");
+			},
+		});
+		const check = await runCodegraphUpdateCheck(exec, { platform: "darwin", home });
+		assert.deepEqual(check, { ran: true, version: "1.6.4", from: "1.6.4", to: "1.6.5" }, "the release published after the CLI's last check is detected and installed");
+		assert.ok(calls.some((call) => call.command === "npm" && call.args[0] === "view"), "the registry was asked, not the cache");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		clearCodegraphUpdateCaches();
+	}
+});
 
 test("runCodegraphUpdateCheck: a prerelease running binary is not masked off the stable release", async () => {
 	clearCodegraphUpdateCaches();

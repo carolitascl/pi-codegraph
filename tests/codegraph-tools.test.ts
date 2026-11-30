@@ -5128,9 +5128,10 @@ test("a refresh whose first attempt spent the whole budget ends there: no backof
  * workspace validation through prepareReadiness to the index run and the daemon warm, is the
  * real path (its cross-session lease tokens are acquired and released per project digest, the
  * same transient state a real session start writes). POSIX-only: the fake CLI is a shell script. */
-function armSessionStartWiring(t: test.TestContext): {
-	fire: (cwd: string) => {
+function armSessionStartWiring(t: test.TestContext, checks: { updateCheck?: () => Promise<{ ran: boolean; version?: string; from?: string; to?: string; reason?: string }> } = {}): {
+	fire: (cwd: string, hasUI?: boolean) => {
 		notices: Array<{ text: string; level: string }>;
+		stderr: string[];
 		syncCapture: Array<{ text: string; level: string }>;
 		calls: () => string[];
 	};
@@ -5141,6 +5142,16 @@ function armSessionStartWiring(t: test.TestContext): {
 		on(event, handler) { handlers.set(event, handler); },
 	} as unknown as ExtensionAPI);
 	const sessionStart = handlers.get("session_start") as (event: unknown, ctx: unknown) => void;
+	// A headless run has no notify surface: the wiring writes its notices to stderr instead, so the
+	// test captures console.error for the whole arm and restores it when the test ends.
+	const stderr: string[] = [];
+	const originalError = console.error;
+	console.error = (...args: unknown[]) => {
+		stderr.push(args.map((arg) => String(arg)).join(" "));
+	};
+	t.after(() => {
+		console.error = originalError;
+	});
 
 	const bin = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-ss-bin-")));
 	const callsLog = join(bin, "calls.log");
@@ -5176,7 +5187,7 @@ function armSessionStartWiring(t: test.TestContext): {
 	// runner's unreachable registry) must never gate it.
 	const restoreChecks = armReadinessChecksForTest({
 		installCheck: async () => ({ installed: true }),
-		updateCheck: async () => ({ ran: false }),
+		updateCheck: checks.updateCheck ?? (async () => ({ ran: false })),
 	});
 	t.after(restoreChecks);
 	armExposureEnsureForTest({ read: () => "{}", write: () => { /* isolated by the fake io */ } });
@@ -5191,11 +5202,11 @@ function armSessionStartWiring(t: test.TestContext): {
 	});
 
 	return {
-		fire: (cwd: string) => {
+		fire: (cwd: string, hasUI = true) => {
 			const notices: Array<{ text: string; level: string }> = [];
 			const ctx = {
 				cwd,
-				hasUI: true,
+				hasUI,
 				ui: { notify: (text: string, level: string) => notices.push({ text, level }) },
 			} as unknown as ExtensionContext;
 			sessionStart({ reason: "startup" }, ctx);
@@ -5204,6 +5215,7 @@ function armSessionStartWiring(t: test.TestContext): {
 			const syncCapture = notices.map((notice) => ({ ...notice }));
 			return {
 				notices,
+				stderr,
 				syncCapture,
 				calls: () => (existsSync(callsLog) ? readFileSync(callsLog, "utf8").trim().split("\n") : []),
 			};
@@ -5227,6 +5239,15 @@ async function untilNotice(notices: Array<{ text: string; level: string }>, patt
 		await new Promise((resolve) => setTimeout(resolve, 25));
 	}
 	assert.ok(notices.some((notice) => pattern.test(notice.text)), `expected a notice matching ${pattern}`);
+}
+
+/** Waits until a line matching `pattern` lands in `lines`, bounded by `deadlineMs`. */
+async function untilLine(lines: string[], pattern: RegExp, deadlineMs: number): Promise<void> {
+	const deadline = Date.now() + deadlineMs;
+	while (Date.now() < deadline && !lines.some((line) => pattern.test(line))) {
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	assert.ok(lines.some((line) => pattern.test(line)), `expected a line matching ${pattern}`);
 }
 
 test("session_start defers the init start notice past the notify window and says it exactly once", { timeout: 20_000 }, async (t) => {
@@ -5259,6 +5280,39 @@ test("session_start defers the init start notice past the notify window and says
 		{ text: "warming up CodeGraph...", level: "info" },
 		{ text: `CodeGraph warm-up failed in ${cwd}`, level: "warning" },
 	], "the deferred start line still precedes the created/warm notices in the chain");
+});
+
+test("session_start writes its notices to stderr when the run has no UI", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const harness = armSessionStartWiring(t);
+	const { notices, stderr } = harness.fire(cwd, false);
+	await untilLine(stderr, /^\[codegraph\] initializing current repo for CodeGraph\.\.\.$/, 5_000);
+	assert.deepEqual(notices, [], "a headless run has no notify surface to receive the line");
+	await untilLine(stderr, /^\[codegraph\] CodeGraph index created$/, 10_000);
+});
+test("session_start announces a codegraph update the check ran", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const harness = armSessionStartWiring(t, { updateCheck: async () => ({ ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" }) });
+	const { notices } = harness.fire(cwd);
+	await untilNotice(notices, /^CodeGraph updated 1\.6\.3 → 1\.6\.4$/, 5_000);
+	assert.ok(!notices.some((notice) => /update skipped/i.test(notice.text)), "a check that ran says nothing about skipping");
+});
+
+test("session_start says nothing about updates when none is due", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const harness = armSessionStartWiring(t);
+	const { notices } = harness.fire(cwd);
+	await untilNotice(notices, /initializing current repo for CodeGraph/, 5_000);
+	assert.ok(!notices.some((notice) => /CodeGraph updated|update skipped/i.test(notice.text)), "the ordinary start never narrates the update check");
 });
 
 test("session_start announces sync through the real path with the existing wording", { timeout: 20_000 }, async (t) => {

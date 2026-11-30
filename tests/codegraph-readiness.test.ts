@@ -4224,6 +4224,9 @@ test("prepareReadiness: an update this session stops the project daemon, removes
 	const folderGoneAtInit: boolean[] = [];
 	const daemonDeadAtRemoval: boolean[] = [];
 	const events: unknown[] = [];
+	// The update check's outcome and the forced rebuild's start, as the session consumes them.
+	const updates: unknown[] = [];
+	const starts: unknown[] = [];
 	const result = await prepareReadiness(fakeInput(cwd, {
 		registryDir: registry,
 		locksDir: locks,
@@ -4248,6 +4251,8 @@ test("prepareReadiness: an update this session stops the project daemon, removes
 			}
 			return true;
 		},
+		onUpdate: (outcome) => updates.push({ ...outcome }),
+		onStart: (action, update) => starts.push({ action, update }),
 		onIndexed: (report) => events.push({ ...report }),
 	}));
 	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" }, "the forced reindex is an ordinary init for the rest of the flow");
@@ -4256,6 +4261,8 @@ test("prepareReadiness: an update this session stops the project daemon, removes
 	assert.deepEqual(folderGoneAtInit, [true], "the whole .codegraph folder — not only the database — is gone when the re-init starts");
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the rebuilt database replaced the removed folder");
 	assert.deepEqual(events, [{ action: "init", ok: true, initAttempts: 1, update: { from: "1.6.3", to: "1.6.4" } }], "the onIndexed report says the reindex came from an update");
+	assert.deepEqual(updates, [{ ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" }], "the update check's outcome reaches the session as soon as it settles");
+	assert.deepEqual(starts, [{ action: "init", update: { from: "1.6.3", to: "1.6.4" } }], "the forced rebuild's start names the version it rebuilds for");
 	assert.deepEqual(daemonDeadAtRemoval, [true], "the daemon had already exited at the removal boundary: shutdown completed before .codegraph went, not merely before the flow returned");
 	assert.equal(existsSync(join(cwd, ".codegraph.pre-update-reindex")), false, "no renamed-aside copy of the old folder exists afterwards: it was deleted outright");
 });

@@ -283,9 +283,11 @@ export async function installedCodegraphVersion(exec: BoundedExec = defaultExec)
 	return parseCodegraphVersion(result.stdout);
 }
 
-/** How long the cached registry latest from the installed CLI stays authoritative: the same
- * 24-hour window its own update check keeps, so a session started inside it never pays the
- * registry round trip — and one started outside it probes exactly as before. */
+/** How long the cached registry latest from the installed CLI stays authoritative for the install
+ * pin: the same 24-hour window its own update check keeps, so a first install inside it never pays
+ * the registry round trip. The update check itself never trusts it: the session-start pass asks the
+ * registry every time (it runs in the background), so a release published after the CLI's last
+ * check is still detected at the next start instead of up to a day later. */
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** The registry-latest record the installed CLI maintains at homedir() +
@@ -323,15 +325,17 @@ let latestMemo: string | undefined;
  * skips the network entirely. Any failure — offline registry, unparseable output — is
  * undefined, and the caller's whole update check skips (fail-open): a missing answer never
  * blocks readiness or updates anything. */
-export async function latestCodegraphVersion(exec: BoundedExec = defaultExec, platform: NodeJS.Platform = process.platform, home: string = homedir()): Promise<string | undefined> {
-	if (latestMemo !== undefined) return latestMemo;
+export async function latestCodegraphVersion(exec: BoundedExec = defaultExec, platform: NodeJS.Platform = process.platform, home: string = homedir(), options: { fresh?: boolean } = {}): Promise<string | undefined> {
+	// A fresh lookup is the session-start check asking the registry itself: the CLI's cached record
+	// still answers install pinning, but it cannot prove nothing newer was published since.
+	if (options.fresh !== true && latestMemo !== undefined) return latestMemo;
 	// Offline is a hard no on the network, and a lookup that cannot run is no answer at all:
 	// undefined — the same fail-open shape as an unreachable registry.
 	if (process.env.PI_OFFLINE === "1") return undefined;
 	// A fresh CLI update-check record answers inside its TTL: one tiny file read replaces the
 	// registry round trip (the session-start budget's ~0.8s network hit), and a hit memoizes
 	// for the process exactly like a registry answer.
-	const cached = cachedCodegraphLatest(home);
+	const cached = options.fresh === true ? undefined : cachedCodegraphLatest(home);
 	if (cached !== undefined) {
 		latestMemo = cached;
 		return cached;
@@ -584,7 +588,7 @@ export async function runCodegraphUpdateCheck(exec: BoundedExec = defaultExec, o
 		if (now !== undefined && now !== pendingUpdateFrom) {
 			const from = pendingUpdateFrom;
 			pendingUpdateFrom = undefined;
-			const latest = await latestCodegraphVersion(exec, platform, home);
+			const latest = await latestCodegraphVersion(exec, platform, home, { fresh: true });
 			if (latest === undefined || now === latest) return { ran: true, version: from, from, to: now };
 			return { ran: true, version: from, from, to: now, reason: `the deferred update settled at ${now}, not the registry latest ${latest}` };
 		}
@@ -598,7 +602,7 @@ export async function runCodegraphUpdateCheck(exec: BoundedExec = defaultExec, o
 	}
 	const installed = await installedCodegraphVersion(exec);
 	if (installed === undefined) return { ran: false, reason: "the running codegraph version is unavailable; the update check was skipped" };
-	const latest = await latestCodegraphVersion(exec, platform, home);
+	const latest = await latestCodegraphVersion(exec, platform, home, { fresh: true });
 	if (latest === undefined) return { ran: false, version: installed, reason: "the npm registry latest for codegraph is unavailable; the update check was skipped" };
 	if (!codegraphVersionDiffers(installed, latest)) return { ran: false, version: installed };
 	const detected = await detectCodegraphInstallSource(exec, { platform, home });

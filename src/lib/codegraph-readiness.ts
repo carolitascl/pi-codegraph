@@ -796,6 +796,9 @@ export interface ReadinessInput {
 	/** Runs the codegraph update check before the index is planned; the default runs it once per
 	 * process through the detected install source and fails open on every step. */
 	updateCheck?(): Promise<CodegraphUpdateCheck>;
+	/** Reports the update check's outcome the moment it settles, before the forced rebuild spends
+	 * seconds on it: a session start announces an update there. A reporter that throws is swallowed. */
+	onUpdate?(outcome: CodegraphUpdateCheck): void;
 	/** Whether codegraph is installed at all; the default installs it once through the first
 	 * available manager (bun, npm, pnpm) when the PATH holds none. */
 	installCheck?(): Promise<InstallOutcome>;
@@ -809,7 +812,7 @@ export interface ReadinessInput {
 	 * win32 shim resolver decide whether the actual replacement init invocation is spawnable.
 	 * The default is the real seam. */
 	spawnSeam?: SpawnCodegraphSeam;
-	onStart?(action: IndexAction): void;
+	onStart?(action: IndexAction, update?: { from: string; to: string }): void;
 	onIndexed?(result: {
 		action: IndexAction;
 		ok: boolean;
@@ -933,6 +936,13 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			} catch {
 				update = { ran: false };
 			}
+			// The check's outcome reaches the caller now, before the forced rebuild below spends seconds
+			// on it, so a session start announces an update even when the rebuild is deferred.
+			try {
+				input.onUpdate?.(update);
+			} catch {
+				/* a reporter's failure is never the pass's */
+			}
 			// A successful update that actually changed the binary version forces one rebuild of
 			// this project's index: the old binary's on-disk formats can outlive the binary, so the
 			// whole .codegraph folder is removed and the ordinary init path below rebuilds it under
@@ -1033,7 +1043,7 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			// window turns the plan into "sync". A child never syncs — it stands down and leaves the
 			// index to the session that just published it.
 			if (childWorktree && action === "sync") return { action: "none", ok: true, warm: "skipped" };
-			try { input.onStart?.(action); } catch { /* never worth stopping the index */ }
+			try { input.onStart?.(action, reindexed); } catch { /* never worth stopping the index */ }
 			let ok: boolean;
 			let seedError: string | undefined;
 			const syncInfo = lastInfoSink();

@@ -1643,13 +1643,30 @@ export function reindexDeferredNotice(reason: ReindexDeferralReason, cwd: string
 }
 
 /**
+ * The notice for the once-per-process update check a session start runs: a binary that moved
+ * says which versions it moved between, a check that could not run says why in one line, and a
+ * check with nothing due stays silent — the ordinary start never narrates itself.
+ */
+export function codegraphUpdateNotice(outcome: { ran: boolean; from?: string; to?: string; reason?: string }): { text: string; level: "info" | "warning" } | undefined {
+	if (outcome.ran) {
+		if (outcome.from === undefined || outcome.to === undefined || outcome.from === outcome.to) return undefined;
+		return { text: `CodeGraph updated ${outcome.from} → ${outcome.to}`, level: "info" };
+	}
+	if (outcome.reason === undefined || outcome.reason.trim().length === 0) return undefined;
+	return { text: `CodeGraph update skipped: ${outcome.reason}`, level: "info" };
+}
+
+/**
  * The notify for the index action a session start is about to run: the init line announces
  * initialization before the first index is built, the sync line keeps its existing text.
  * Emitted through onStart before the index dispatch runs, so a session that will build or
  * refresh the index announces it first.
  */
-export function indexStartNotice(action: "init" | "sync"): { text: string; level: "info" } {
+export function indexStartNotice(action: "init" | "sync", update?: { from: string; to: string }): { text: string; level: "info" } {
 	if (action === "sync") return { text: "syncing the CodeGraph index...", level: "info" };
+	// The forced rebuild follows an update that moved the binary: its start line names the version
+	// the new index will carry, instead of reading like a first creation.
+	if (update !== undefined) return { text: `updating CodeGraph to ${update.to}, rebuilding the index...`, level: "info" };
 	return { text: "initializing current repo for CodeGraph...", level: "info" };
 }
 
@@ -1662,7 +1679,7 @@ export function indexStartNotice(action: "init" | "sync"): { text: string; level
  * A sequence that stopped on an unconfirmed teardown reports that stop instead of the manual init.
  */
 export function indexedNotice(
-	result: { action: IndexAction; ok: boolean; stoodDown?: boolean; daemonAlive?: boolean; exitCode?: number | null; stderrTail?: string; initAttempts?: number; /** Why the init retry sequence stopped early; "teardown-unconfirmed" means a writer of the failed attempt may still be running. */ initStop?: "teardown-unconfirmed" },
+	result: { action: IndexAction; ok: boolean; /** Present when this pass forced a reindex because the writing binary version changed. */ update?: { from: string; to: string }; stoodDown?: boolean; daemonAlive?: boolean; exitCode?: number | null; stderrTail?: string; initAttempts?: number; /** Why the init retry sequence stopped early; "teardown-unconfirmed" means a writer of the failed attempt may still be running. */ initStop?: "teardown-unconfirmed" },
 	cwd: string,
 ): { text: string; level: "info" | "warning" } | undefined {
 	// "none" is reported before anything runs and carries no notice of its own.
@@ -1670,6 +1687,7 @@ export function indexedNotice(
 	if (result.ok) {
 		if (result.action === "sync") return { text: "CodeGraph index synced", level: "info" };
 		if (result.stoodDown) return { text: `CodeGraph index creation deferred in ${cwd}: the main checkout is creating its index`, level: "info" };
+		if (result.update !== undefined) return { text: `CodeGraph index rebuilt for ${result.update.to}`, level: "info" };
 		return { text: "CodeGraph index created", level: "info" };
 	}
 	if (result.action === "sync") return codegraphSyncFailureNotice(cwd, "sync", result);
@@ -2255,8 +2273,11 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 			// Pi throws from ctx.hasUI once the session was replaced, reloaded or torn down, and a
 			// notice that outlives its session by a timer tick must drop the line rather than raise
 			// out of that timer: a notice is information, the crash would not be.
+			// A headless run (print mode: hasUI false) has no notify surface, so the same line goes to
+			// stderr — pi -p keeps stdout for the answer — instead of vanishing with no UI to paint it.
 			try {
 				if (ctx.hasUI) ctx.ui.notify(text, level);
+				else console.error(level === "warning" ? `[codegraph] warning: ${text}` : `[codegraph] ${text}`);
 			} catch {
 				/* a stale session's ctx drops the notice */
 			}
@@ -2275,6 +2296,12 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 			// keep the real ones.
 			...(readinessChecks?.installCheck !== undefined ? { installCheck: readinessChecks.installCheck } : {}),
 			...(readinessChecks?.updateCheck !== undefined ? { updateCheck: readinessChecks.updateCheck } : {}),
+			// The check's outcome is announced the moment it settles: the index notices below then
+			// name the version the forced rebuild carries.
+			onUpdate: (outcome) => {
+				const notice = codegraphUpdateNotice(outcome);
+				if (notice) say(notice.text, notice.level);
+			},
 			run: runCodegraph,
 			seed: async (workspace) => {
 				const seeded = await seedWorktreeIndex({ cwd: workspace, run: runCodegraphSeedSync });
@@ -2293,11 +2320,11 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 				if (outcome.wedged) recordStartupDaemonSkip(workspace);
 				return outcome.ok;
 			},
-			onStart: (action) => {
+			onStart: (action, update) => {
 				// prepareReadiness reports only a planned action here: "none" returned before this
 				// point, so the notice is mapped for the action that is about to run.
 				if (action === "none") return;
-				const notice = indexStartNotice(action);
+				const notice = indexStartNotice(action, update);
 				// onStart itself stays synchronous - it fires before the index dispatch runs, ahead of
 				// the lock wait - but the say waits out the session_start notify window so the TUI
 				// paints the line instead of a later extension's notify replacing it before the first
