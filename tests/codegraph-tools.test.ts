@@ -11,7 +11,7 @@ import { clearCodegraphResolveCache, resolveCodegraphShimState } from "../src/li
 import { MAX_REPLY_CHARS, resetDaemonRegistryMemo, type DaemonCallResult } from "../src/lib/codegraph-daemon.ts";
 import { acquireInitLock, leaseHostIdentity, leaseMachineIdentity, lockPathFor } from "../src/lib/codegraph-lease.ts";
 import type { EnsureExposureIo } from "../src/lib/codegraph-mcp-exposure.ts";
-import { GROUP_GONE_CAP_MS, INIT_RETRY_COUNT, KILL_ESCALATE_MS, LOCK_LOSER_ADOPT_MS, LOCK_LOSER_POLL_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, maybeRewarm, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
+import { GROUP_GONE_CAP_MS, INIT_RETRY_COUNT, KILL_ESCALATE_MS, SYNC_RETRY_DELAY_MS, SYNC_TIMEOUT_MS, WARMUP_TIMEOUT_MS, maybeRewarm, type CodegraphRun, type IndexState } from "../src/lib/codegraph-readiness.ts";
 import codeGraphTools, {
 	armCodegraphEntryResolverForTest,
 	armCodegraphExecForTest,
@@ -41,9 +41,14 @@ import codeGraphTools, {
 	type DaemonExplore,
 } from "../src/extensions/codegraph-tools.ts";
 
+/** The host PATH as this file loaded, before any fixture replaces it: a workspace's git init
+ * must keep resolving on POSIX hosts, where the win32 PATH fixtures scrub process.env.PATH
+ * outright (the win32 branch appends the host PATH instead, so git resolves there unaided). */
+const hostPath = process.env.PATH ?? "";
+
 function workspace(t: test.TestContext): string {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-")));
-	execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore" });
+	execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "ignore", env: { ...process.env, PATH: hostPath, Path: hostPath } });
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	return cwd;
 }
@@ -2879,6 +2884,16 @@ function networkSkipFixtures(t: test.TestContext): { nativeDir: string; shimDir:
 	return { nativeDir, shimDir, shimScript, localDir, localScript };
 }
 
+/** The git interrogations a win32 PATH fixture's search still makes: the fixture scrubs
+ * process.env.PATH, so the default git runner cannot resolve git on a POSIX host — the
+ * fixture's subject is the resolver scan and the child's PATH, not the git interrogation. */
+const fixtureGitRun = (args: readonly string[], at: string): string => {
+	if (args.includes("--show-toplevel")) return at;
+	if (args.includes("--is-inside-work-tree")) return "true";
+	if (args.includes("--git-path")) return ".git/info/exclude";
+	throw new Error("unexpected git interrogation: " + args.join(" "));
+};
+
 test("win32: a network PATH entry is never scanned — the native executable, shim and package behind it lose to a later local entry", async (t) => {
 	withoutChildEnv(t);
 	const { nativeDir, shimDir, localDir, localScript } = networkSkipFixtures(t);
@@ -2901,7 +2916,7 @@ test("win32: a network PATH entry is never scanned — the native executable, sh
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
 
-	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
+	const result = await createCodeGraphTool(undefined, { ...cliFallbackSearch, gitRun: fixtureGitRun }).execute(
 		"test",
 		symbolQuery,
 		undefined,
@@ -2936,7 +2951,7 @@ test("win32: the same fixtures behind local PATH entries still win by PATH order
 	}) as unknown as Parameters<typeof armCodegraphExecForTest>[0]);
 	t.after(restoreExec);
 
-	const result = await createCodeGraphTool(undefined, cliFallbackSearch).execute(
+	const result = await createCodeGraphTool(undefined, { ...cliFallbackSearch, gitRun: fixtureGitRun }).execute(
 		"test",
 		symbolQuery,
 		undefined,
@@ -5036,7 +5051,7 @@ test("awaitSearchSync: a failing sync beside a live daemon notifies info, a daem
 	assert.equal(notices[1].text, `codegraph sync failed in ${deadCwd}`);
 });
 
-test("one budget covers the whole live-daemon refresh: the retry and the lock-loser wait draw on what the first attempt left", async (t) => {
+test("one budget covers the whole live-daemon refresh: the retry and its backoff draw on what the first attempt left", async (t) => {
 	withoutChildEnv(t);
 	const cwd = workspace(t);
 	await writeIndex(["init", cwd], { cwd, maxBuffer: 1 });
@@ -5046,8 +5061,8 @@ test("one budget covers the whole live-daemon refresh: the retry and the lock-lo
 	writeFileSync(socket, "");
 	writeFileSync(join(registry, "record.json"), JSON.stringify({ root: cwd, socketPath: socket, startedAt: 1, pid: process.pid }));
 	// The busy window that never clears: the concurrent writer (the daemon's own auto-sync) grabs
-	// the lock as the first attempt fails against it and stays live for the whole wait, so the poll
-	// runs its full bounded window and the retry draws on the budget that survives it. The lock
+	// the lock as the first attempt fails against it and stays live for the whole backoff, so the
+	// one bounded backoff runs its full delay and the retry draws on the budget that survives it. The lock
 	// appears with that failure, never before the call: a writer already live when the refresh
 	// starts is a refresh in progress, which the claim-then-adopt pre-check answers by running
 	// nothing here — no attempt, no wait, no retry.
@@ -5079,10 +5094,10 @@ test("one budget covers the whole live-daemon refresh: the retry and the lock-lo
 	});
 
 	assert.equal(refreshed, true, "a refresh covered the search even though the sync failed");
-	assert.deepEqual(sleeps, Array(LOCK_LOSER_ADOPT_MS / LOCK_LOSER_POLL_MS).fill(LOCK_LOSER_POLL_MS), "the wait polls at the lock-loser cadence and never outlives its window");
+	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "the backoff before the one retry is the single bounded sync-retry delay");
 	assert.equal(budgets.length, 2, "the failing sync beside a live daemon is retried once");
 	assert.equal(budgets[0], SYNC_TIMEOUT_MS, "the first attempt gets the whole sync budget");
-	assert.equal(budgets[1], SYNC_TIMEOUT_MS - LOCK_LOSER_ADOPT_MS, "a fast-failing first attempt leaves the budget minus the bounded wait for the retry");
+	assert.equal(budgets[1], SYNC_TIMEOUT_MS - SYNC_RETRY_DELAY_MS, "a fast-failing first attempt leaves the budget minus the bounded backoff for the retry");
 	assert.ok(budgets[1] + sleeps.reduce((total, ms) => total + ms, 0) <= SYNC_TIMEOUT_MS, "attempt plus wait plus retry stay inside one sync budget");
 });
 

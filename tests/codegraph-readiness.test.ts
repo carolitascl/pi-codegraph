@@ -20,7 +20,6 @@ import {
 	INIT_RETRY_COUNT,
 	killedProcessGone,
 	killWindowsTree,
-	LOCK_LOSER_POLL_MS,
 	maybeRewarm,
 	planIndexAction,
 	prepareReadiness,
@@ -3382,7 +3381,7 @@ test("prepareReadiness: a failed sync beside a live daemon is retried once the c
 	writeFileSync(socket, "");
 	fakeRegistryRecord(registry, cwd, socket, process.pid);
 	// The busy window the first attempt lost: a live writer in codegraph.lock, cleared by the
-	// winner's completion during the loser's first poll tick.
+	// winner's completion during the loser's backoff.
 	writeFileSync(join(cwd, ".codegraph", "codegraph.lock"), String(process.pid));
 	const calls: string[] = [];
 	const sleeps: number[] = [];
@@ -3399,7 +3398,7 @@ test("prepareReadiness: a failed sync beside a live daemon is retried once the c
 	}));
 	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" });
 	assert.deepEqual(calls, ["run:sync -q", "run:sync -q"], "the failed first sync beside a live daemon is retried once");
-	assert.deepEqual(sleeps, [LOCK_LOSER_POLL_MS], "the retry waits out the winner's writer in one poll tick, not a fixed backoff");
+	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "the retry waits out the winner's writer within the bounded sync-retry backoff");
 });
 
 test("prepareReadiness: a failed sync beside a live daemon is not retried into a linked .codegraph", async (t) => {
@@ -3632,7 +3631,7 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 			calls.push(args.join(" "));
 			if (args[0] === "sync") onInfo?.({ ok: false, exitCode: 2, stderrTail: "wedged" });
 			// The busy window the first attempt lost: the winner's writer grabs codegraph.lock as
-			// that attempt fails against it and clears it during the loser's first poll tick (the
+			// that attempt fails against it and clears it during the loser's backoff (the
 			// sleep seam), and the retry that follows is driven by that completion. Never before
 			// the call: a writer already live when the refresh starts is a refresh in progress,
 			// which the claim-then-adopt pre-check answers by running nothing here.
@@ -3644,7 +3643,7 @@ test("syncBeforeSearch: beside a live daemon a failed sync retries once; daemon-
 		},
 	});
 	assert.deepEqual(calls, ["sync -q", "sync -q"], "the first failing sync is retried once beside a live daemon");
-	assert.deepEqual(sleeps, [LOCK_LOSER_POLL_MS], "the retry follows the winner's completion in one poll tick, not a fixed backoff");
+	assert.deepEqual(sleeps, [SYNC_RETRY_DELAY_MS], "the retry follows the winner's completion within the bounded sync-retry backoff");
 	assert.deepEqual(failures, [], "a successful retry reports nothing");
 
 	const deadCwd = dir(t, "search-dead-detail");

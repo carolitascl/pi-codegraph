@@ -164,8 +164,9 @@ test("latestCodegraphVersion: a fresh update-check cache serves with zero npm vi
 			else process.env.PI_OFFLINE = priorOffline;
 		}
 
-		// A fresh record whose latest is newer than the local binary: the cache is the whole
-		// answer — zero npm view — and the check runs on the cached latest, "v" prefix and all.
+		// A fresh record whose latest is newer than the local binary: the record answers the
+		// non-fresh lookup — zero npm view, "v" prefix normalized — while the session-start check
+		// still asks the registry itself (fresh: true) beside it.
 		clearCodegraphUpdateCaches();
 		const before = writeUpdateCheckCache(scratch, Date.now(), "v1.6.4");
 		let binary = "codegraph 1.6.3";
@@ -175,7 +176,7 @@ test("latestCodegraphVersion: a fresh update-check cache serves with zero npm vi
 			npm: (args) => {
 				if (args[0] !== "view") return undefined;
 				freshViews += 1;
-				return ok("9.9.9");
+				return ok("1.6.4");
 			},
 			which: () => ok(`${scratch}/.bun/bin/codegraph`),
 			bun: () => {
@@ -183,9 +184,12 @@ test("latestCodegraphVersion: a fresh update-check cache serves with zero npm vi
 				return ok("");
 			},
 		});
+		const cached = await latestCodegraphVersion(fresh.exec, "darwin", scratch);
+		assert.equal(cached, "1.6.4", "a fresh record serves the non-fresh lookup with the v prefix normalized");
+		assert.equal(freshViews, 0, "the record answers install pinning: the registry round trip never runs");
 		const check = await runCodegraphUpdateCheck(fresh.exec, { platform: "darwin", home: scratch });
-		assert.equal(freshViews, 0, "a fresh cache serves the latest: the registry round trip never runs");
-		assert.deepEqual(check, { ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" }, "the check updates to the cached latest, v prefix normalized");
+		assert.equal(freshViews, 1, "the session-start check asks the registry itself even beside a fresh record");
+		assert.deepEqual(check, { ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" }, "the check updates to the registry latest");
 		assert.equal(readFileSync(join(scratch, ".codegraph", "update-check.json"), "utf8"), before, "the cache is strictly read-only: the CLI owns every write");
 
 		// A record past the TTL: exactly one npm view, and its answer supersedes the stale value.
@@ -1118,7 +1122,7 @@ test("runCodegraphUpdateCheck: a deferred fallback transition settles on the nex
 	assert.equal(deferred.ran, false, "the pass beside a possibly-surviving installer stays silent");
 	const settled = await runCodegraphUpdateCheck(exec, { platform: "darwin", home });
 	assert.deepEqual(settled, { ran: true, version: "1.6.3", from: "1.6.3", to: "1.6.4" }, "the next pass reports the transition the deferred installer completed");
-	assert.deepEqual(calls.slice(5).map((call) => call.command), ["codegraph"], "the settle re-probe reads the binary only — no installer, no registry call (memoized)");
+	assert.deepEqual(calls.slice(5).map((call) => call.command), ["codegraph", "npm"], "the settle re-probe reads the binary and the registry latest — no installer ever runs beside the unconfirmed tree");
 	clearCodegraphUpdateCaches();
 });
 
