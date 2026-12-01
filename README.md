@@ -12,11 +12,9 @@ Pi extension package: the CodeGraph runtime, the `codegraph` tool and the codegr
 - `src/index.ts`: extension entry point (the `pi.extensions` manifest entry).
 - `src/extensions/codegraph-tools.ts`: the `codegraph` tool and its session wiring.
 - `src/extensions/codegraph-first-gate.ts`: the codegraph-first gates.
-- `src/extensions/codegraph-skill-install.ts`: the skill-install extension, publishing the bundled skills into `~/.agents/skills` at session start.
-- `src/lib/codegraph-skill-install.ts`: the install logic (byte-identical no-op, replace on differs).
 - `src/lib/`: the runtime modules (daemon, leases, readiness, seeding, update, mcp.json exposure, agent tools, canonical roots, CLI resolution, worktree identity, win32 taskkill path).
 - `tests/`: behavior tests, run with `bun test`.
-- `skills/codegraph-first/`: the `codegraph-first` skill the model reads (the `pi.skills` manifest entry). At every session start the `codegraph-skill-install` extension publishes the skill to `~/.agents/skills/codegraph-first/SKILL.md` — created when missing, replaced when its bytes differ from the bundled copy (a manual copy never fights an update), untouched when identical — so Pi and the skill registry discover the skill from any workspace, not only through the package manifest. The copy is best-effort: a failure is reported as a warning and never delays or breaks session start.
+- `skills/codegraph-first/`: the `codegraph-first` skill the model reads (the `pi.skills` manifest entry).
 
 ## What it enforces
 
