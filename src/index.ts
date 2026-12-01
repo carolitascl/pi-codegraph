@@ -1,17 +1,23 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import codegraphFirstGate from "./extensions/codegraph-first-gate.ts";
+import codegraphSkillWarmup from "./extensions/codegraph-skill-warmup.ts";
 import codeGraphTools from "./extensions/codegraph-tools.ts";
 import { startSessionExposureChain, stopSessionExposureChain } from "./lib/codegraph-mcp-exposure.ts";
 import { CHILD_ENV } from "./lib/codegraph-readiness.ts";
 
 /**
  * pi-codegraph entry point: the codegraph-first gates, then the codegraph tool with its
- * session wiring. Handlers run in registration order, so this keeps the order the two
+ * session wiring, then the warmup that injects the codegraph-first skill into the first
+ * run's system prompt. Handlers run in registration order, so this keeps the order the two
  * extensions had when Pi discovered them side by side in gentle-shell.
  */
 export default function piCodegraph(pi: ExtensionAPI): void {
   codegraphFirstGate(pi);
   codeGraphTools(pi);
+  // Puts the packaged codegraph-first skill into the first run's system prompt: Pi starts
+  // every skill as metadata only, so the rules are otherwise present only when the model
+  // reads the skill on demand.
+  codegraphSkillWarmup(pi);
   // The session's `serve --mcp` chain is session-scoped — it serves this session's project
   // path — so it must not outlive the session (the study's F11 finding). Only a chain the
   // session started through the module's start seam is recorded and stopped, with the

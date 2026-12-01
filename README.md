@@ -12,13 +12,14 @@ Pi extension package: the CodeGraph runtime, the `codegraph` tool and the codegr
 - `src/index.ts`: extension entry point (the `pi.extensions` manifest entry).
 - `src/extensions/codegraph-tools.ts`: the `codegraph` tool and its session wiring.
 - `src/extensions/codegraph-first-gate.ts`: the codegraph-first gates.
+- `src/extensions/codegraph-skill-warmup.ts`: the warmup that injects the packaged skill into the first run's system prompt.
 - `src/lib/`: the runtime modules (daemon, leases, readiness, seeding, update, mcp.json exposure, agent tools, canonical roots, CLI resolution, worktree identity, win32 taskkill path).
 - `tests/`: behavior tests, run with `bun test`.
 - `skills/codegraph-first/`: the `codegraph-first` skill the model reads (the `pi.skills` manifest entry).
 
 ## What it enforces
 
-The rules below are applied at run time and reset at every user prompt. The `codegraph-first` skill in this package explains each one to the model.
+The rules below are applied at run time and reset at every user prompt. The `codegraph-first` skill in this package explains each one to the model, and its text is injected verbatim into the system prompt at each session's first run in a workspace the gates themselves would touch (an index present or a project root), so the rules are present even when the skill is not loaded on demand.
 
 - **Searches are never blocked**: `grep`, `find` and `ls` calls and bash commands running rg, grep, fd, find, ag or ack are admitted, never refused. Every one runs only after codegraph did: a `query` or `explore` of your own covers exactly the search that follows it, and any other search waits for the gate's own consult (the index refresh the first query of a prompt runs, then a minimal explore through the daemon, silently and fail-open), so codegraph comes first for every search, not only the prompt's first.
 - **Codegraph before memory**: `mem_context`, `mem_search` and `mem_get_observation` are blocked only beside a codegraph call: while one is in flight, or when the tool batch of a turn lists the read beside a codegraph call. A prompt that searched the workspace needs no credit from the model: the gate consults codegraph once before the first memory read (the index refresh the first query of a prompt runs — or, beside a live, serving daemon, its answered health probe — then a minimal explore through the daemon, silently and fail-open), admits the read once that consult settled, and never repeats it within the prompt. A memory-only prompt is never gated, and nothing is gated in a workspace without `.codegraph/codegraph.db`.
