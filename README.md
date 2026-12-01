@@ -1,10 +1,10 @@
 # pi-codegraph
 
-Pi extension package: the CodeGraph runtime, the `codegraph` tool and the codegraph-first gates, wired into both agent homes — Pi (`~/.pi/agent`) and gentle-shell (`~/.gentle-shell/agent`).
+Pi extension package that provides CodeGraph, wired into both agent homes (~/.pi/agent and ~/.gentle-shell/agent). It updates the binary to the latest release, re-inits the index when the version changes, inits a project without an index, warms up the daemon at session start, and syncs before a query. A search outside a worktree gets an index created on demand in the project root, and a linked worktree is seeded from its main checkout instead. Subagents get CodeGraph search in both cases, through the shared index.
 
 ## Install
 
-- Install from GitHub with `pi install git:github.com/carolitascl/pi-codegraph`.
+- Install from GitHub with `pi install git:github.com/carolitascl/pi-codegraph` or `gentle-shell install git:github.com/carolitascl/pi-codegraph`.
 - As an alternative add clone directory to `packages` in `~/.pi/agent/settings.json` and `~/.gentle-shell/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
 
 ## Layout
