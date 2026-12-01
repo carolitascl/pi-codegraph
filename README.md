@@ -4,8 +4,14 @@ Pi extension package that provides CodeGraph, wired into both agent homes (~/.pi
 
 ## Install
 
-- Install from GitHub with `pi install git:github.com/carolitascl/pi-codegraph` or `gentle-shell install git:github.com/carolitascl/pi-codegraph`.
-- As an alternative add clone directory to `packages` in `~/.pi/agent/settings.json` and `~/.gentle-shell/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
+- Install from GitHub
+```bash
+pi install git:github.com/carolitascl/pi-codegraph 
+```
+```bash
+gentle-shell install git:github.com/carolitascl/pi-codegraph
+```
+- As an alternative clone it and add cloned directory to `packages` in `~/.pi/agent/settings.json` and `~/.gentle-shell/agent/settings.json`, or try it for one session with `pi -e <this directory>`.
 
 ## Layout
 
