@@ -8,8 +8,9 @@ import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphShimState,
 import { daemonFor, daemonHealth, exploreViaDaemon, MAX_REPLY_CHARS, type DaemonCallResult } from "../lib/codegraph-daemon.ts";
 import { seedWorktreeIndex } from "../lib/codegraph-seed.ts";
 import { CHILD_ENV, firstLineOf, indexState, maybeRewarm, planIndexAction, prepareReadiness, runCodegraph, runCodegraphSeedSync, syncBeforeSearch, warmUpDaemon, warmUpDaemonDetailed, waitForKilledGroup, WARMUP_TIMEOUT_MS, GROUP_GONE_CAP_MS, KILL_ESCALATE_MS, type IndexAction, type IndexState, type ReadinessInput, type ReadinessResult, type SearchSyncInput, type SessionStartReason, type WarmUpOutcome, type ReindexDeferralReason } from "../lib/codegraph-readiness.ts";
-import { ensureAgentToolsInAgentHomes, type AgentToolsIo } from "../lib/codegraph-agent-tools.ts";
-import { ensureDirectExposureInAgentHomes } from "../lib/codegraph-mcp-exposure.ts";
+import { ensureAgentToolOverlays } from "../lib/codegraph-agent-overlays.ts";
+import { restorePristineAgentDefinitions, type RestoreIo } from "../lib/codegraph-agent-restore.ts";
+import { ensureDirectExposureInAgentHomes, type EnsureExposureIo } from "../lib/codegraph-mcp-exposure.ts";
 import type { CodegraphUpdateCheck, InstallOutcome } from "../lib/codegraph-update.ts";
 import { isNetworkPathEntry, pathEnvWithoutNetworkEntries } from "../lib/win32-network-path.ts";
 
@@ -2165,22 +2166,24 @@ export function registerCodeGraphTool(pi: ExtensionAPI): void {
 	pi.registerTool(createCodeGraphTool());
 }
 
-/** The one in-process config ensure (mcp.json exposure, then the agent definitions' tools): later session starts are no-ops. */
+/** The one in-process config ensure (mcp.json exposure, then the agent tool overlay): later session starts are no-ops. */
 let exposureEnsured = false;
 
 /**
- * The file io the config ensures run with: undefined means the real agent-home files. A test
- * seam in the AgentToolsIo shape (the exposure io plus directory listings), so the session-start
- * wiring is observable without ever touching a real home.
+ * The file and network io the config ensures and the pristine-restore check run with: undefined
+ * means the real agent-home files and network. A test seam, the exposure io plus the directory
+ * listing and the fetch the restore needs, so the session-start wiring is observable without ever
+ * touching a real home or the network.
  */
-let exposureIo: AgentToolsIo | undefined;
+export type ExposureIo = EnsureExposureIo & Pick<RestoreIo, "list" | "fetch">;
+let exposureIo: ExposureIo | undefined;
 
 /**
  * Test seam for the session-start config wiring: installs the io the next ensures run with
  * and re-arms the once-per-process flag, so one test process can exercise both a parent and a
  * child session. Production never calls this; the default keeps the real agent-home files.
  */
-export function armExposureEnsureForTest(io: AgentToolsIo | undefined): void {
+export function armExposureEnsureForTest(io: ExposureIo | undefined): void {
 	exposureIo = io;
 	exposureEnsured = false;
 }
@@ -2209,7 +2212,7 @@ function ensureExposureOnce(): void {
 	exposureEnsured = true;
 	try {
 		ensureDirectExposureInAgentHomes(homedir(), exposureIo);
-		ensureAgentToolsInAgentHomes(homedir(), exposureIo);
+		ensureAgentToolOverlays(homedir(), exposureIo);
 	} catch {
 		/* never surface: the config patches are best effort */
 	}
@@ -2301,6 +2304,9 @@ export default function codeGraphTools(pi: ExtensionAPI): void {
 			onUpdate: (outcome) => {
 				const notice = codegraphUpdateNotice(outcome);
 				if (notice) say(notice.text, notice.level);
+				// The pristine-restore check rides the version check: an agent home whose definitions
+				// still list a codegraph tool is restored from the upstream assets, silently.
+				void restorePristineAgentDefinitions(homedir(), exposureIo);
 			},
 			run: runCodegraph,
 			seed: async (workspace) => {

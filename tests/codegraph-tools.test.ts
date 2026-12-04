@@ -1522,15 +1522,15 @@ test("session_start ensures direct mcp exposure once per process, and a child se
 	sessionStart({ reason: "reload" }, ctx);
 	sessionStart({ reason: "reload" }, ctx);
 	assert.equal(exposure.reads.length, 4, "each agent-home mcp.json is read once per update attempt (initial read plus the pre-publish re-verify)");
-	assert.equal(exposure.writes.length, 2, "each agent-home mcp.json is written exactly once");
+	assert.equal(exposure.writes.filter((path) => path.endsWith("mcp.json")).length, 2, "each agent-home mcp.json is written exactly once");
 });
 
-test("session_start adds the codegraph tools to every gentle-ai-* agent definition once per process, and a child session never does", (t) => {
+test("session_start writes the agent tool overlay into every config home once per process, and a child session never does", (t) => {
 	withoutChildEnv(t);
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	const pi = {
 		registerTool() {
-			/* the registered tool's shape is covered above */
+			/* the registered tool shape is covered above */
 		},
 		on(event: string, handler: (event: unknown, ctx: unknown) => void) {
 			handlers.set(event, handler);
@@ -1542,59 +1542,203 @@ test("session_start adds the codegraph tools to every gentle-ai-* agent definiti
 	// handler never spawns a real CodeGraph command.
 	const ctx = { cwd: workspace(t) } as ExtensionContext;
 
-	// Two distinct fixture agent homes, so the two agents directories stay two update targets.
+	// Two distinct overlay homes: the Pi config home, and the Gentle Shell home, whose overlay
+	// home is the gentle-ai folder next to its agent dir. The launcher marker is cleared so the
+	// Shell home derives from GENTLE_SHELL_HOME alone.
+	const piConfigHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-piconfig-")));
+	const shellHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-shellhome-")));
+	t.after(() => {
+		rmSync(piConfigHome, { recursive: true, force: true });
+		rmSync(shellHome, { recursive: true, force: true });
+	});
+	const previousPiConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
+	const previousShellHome = process.env.GENTLE_SHELL_HOME;
+	const previousShellConfigHome = process.env.GENTLE_SHELL_CONFIG_HOME;
+	process.env.GENTLE_PI_CONFIG_HOME = piConfigHome;
+	process.env.GENTLE_SHELL_HOME = join(shellHome, ".gentle-shell", "agent");
+	delete process.env.GENTLE_SHELL_CONFIG_HOME;
+	t.after(() => {
+		if (previousPiConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
+		else process.env.GENTLE_PI_CONFIG_HOME = previousPiConfigHome;
+		if (previousShellHome === undefined) delete process.env.GENTLE_SHELL_HOME;
+		else process.env.GENTLE_SHELL_HOME = previousShellHome;
+		if (previousShellConfigHome === undefined) delete process.env.GENTLE_SHELL_CONFIG_HOME;
+		else process.env.GENTLE_SHELL_CONFIG_HOME = previousShellConfigHome;
+	});
+
+	// The armed io answers the mcp.json read with no codegraph entry, so the only writes the
+	// session start can attempt are those of the overlay.
+	const writes: string[] = [];
+	armExposureEnsureForTest({ read: () => "{}", write: (path) => { writes.push(path); } });
+	t.after(() => armExposureEnsureForTest(undefined));
+
+	// A child session never writes an overlay: the parent session owns the config.
+	process.env.GENTLE_PI_AGENTS_CHILD = "1";
+	sessionStart({ reason: "reload" }, ctx);
+	sessionStart({ reason: "reload" }, ctx);
+	delete process.env.GENTLE_PI_AGENTS_CHILD;
+	assert.deepEqual(writes, [], "a child session never writes an overlay");
+
+	// The parent session writes the overlay of each home exactly once; its second start is a no-op.
+	sessionStart({ reason: "reload" }, ctx);
+	sessionStart({ reason: "reload" }, ctx);
+	const overlay = join("agent-overlays.d", "pi-codegraph.json");
+	assert.deepEqual(writes, [join(piConfigHome, overlay), join(shellHome, ".gentle-shell", "gentle-ai", overlay)], "the overlay of each home is written exactly once, the Pi home first");
+});
+
+/** One stale Pi agent home behind an armed io that records every request and every definition write; the network answers from a one-file listing. Call after armSessionStartWiring, whose io it replaces. */
+function armStaleAgentHome(t: test.TestContext): { agentHome: string; requests: string[]; restored: string[] } {
+	const agentHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-stale-")));
+	t.after(() => rmSync(agentHome, { recursive: true, force: true }));
+	const previousAgentHome = process.env.GENTLE_PI_AGENT_HOME;
+	process.env.GENTLE_PI_AGENT_HOME = agentHome;
+	t.after(() => {
+		if (previousAgentHome === undefined) delete process.env.GENTLE_PI_AGENT_HOME;
+		else process.env.GENTLE_PI_AGENT_HOME = previousAgentHome;
+	});
+	const lf = String.fromCharCode(10);
+	const stale = ["---", "name: explore", "tools:", "  - read", "  - codegraph", "---", "Prompt."].join(lf) + lf;
+	const listing = JSON.stringify([{ name: "gentle-ai-explore.md", type: "file", download_url: "https://raw.test/gentle-ai-explore.md" }]);
+	const requests: string[] = [];
+	const restored: string[] = [];
+	armExposureEnsureForTest({
+		read: (path) => (path.endsWith(".md") ? stale : "{}"),
+		write: (path, text) => {
+			if (path.endsWith(".md")) restored.push(path + "=" + text);
+		},
+		list: (dir) => (dir === join(agentHome, "agents") ? ["gentle-ai-explore.md"] : undefined),
+		fetch: async (url, method) => {
+			requests.push(`${method} ${url}`);
+			if (method === "HEAD") return new Response(null, { status: 200 });
+			return new Response(url.endsWith("contents/assets/agents") ? listing : "pristine" + lf, { status: 200 });
+		},
+	});
+	return { agentHome, requests, restored };
+}
+
+test("the version-update check restores an agent home whose definitions still list codegraph, after a connectivity probe", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	const lf = String.fromCharCode(10);
+	writeFileSync(join(cwd, "package.json"), "{}" + lf);
+	const harness = armSessionStartWiring(t);
+	// One stale Pi agent home: its only definition still carries the entry an earlier version
+	// spliced in. The Shell home is not enumerated at all: the io reports it missing.
+	const { agentHome, requests, restored } = armStaleAgentHome(t);
+	const { notices } = harness.fire(cwd);
+	await untilLine(restored, /=pristine/, 5_000);
+	assert.deepEqual(requests, ["HEAD https://api.github.com/", "GET https://api.github.com/repos/Gentleman-Programming/gentle-shell/contents/assets/agents", "GET https://raw.test/gentle-ai-explore.md"], "connectivity is probed before the listing, and the listing before the download");
+	assert.deepEqual(restored, [join(agentHome, "agents", "gentle-ai-explore.md") + "=pristine" + lf], "the upstream file replaces the stale definition in place");
+	await awaitWarmTail(notices);
+});
+
+test("the pristine-restore check still runs when the version-update check itself fails", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	const lf = String.fromCharCode(10);
+	writeFileSync(join(cwd, "package.json"), "{}" + lf);
+	const harness = armSessionStartWiring(t, {
+		updateCheck: async () => {
+			throw new Error("registry unreachable");
+		},
+	});
+	const { requests, restored } = armStaleAgentHome(t);
+	const { notices } = harness.fire(cwd);
+	await untilLine(restored, /=pristine/, 5_000);
+	assert.equal(restored.length, 1, "a failed version check never holds the restore back");
+	assert.deepEqual(requests.slice(0, 2), ["HEAD https://api.github.com/", "GET https://api.github.com/repos/Gentleman-Programming/gentle-shell/contents/assets/agents"]);
+	await awaitWarmTail(notices);
+});
+
+test("a child session never runs the pristine-restore check, even with a stale home armed", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	const cwd = workspace(t);
+	const lf = String.fromCharCode(10);
+	writeFileSync(join(cwd, "package.json"), "{}" + lf);
+	const harness = armSessionStartWiring(t);
+	const { requests, restored } = armStaleAgentHome(t);
+	// The harness fires the handler as a parent; the child flag marks this one start.
+	process.env.GENTLE_PI_AGENTS_CHILD = "1";
+	harness.fire(cwd);
+	delete process.env.GENTLE_PI_AGENTS_CHILD;
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.deepEqual(requests, [], "a child session never probes or fetches");
+	assert.deepEqual(restored, [], "a child session never writes a definition");
+});
+
+test("a restore that fails inside the update-check callback never surfaces as an unhandled rejection", { timeout: 20_000 }, async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX fake-bin harness");
+	withoutChildEnv(t);
+	const cwd = workspace(t);
+	const lf = String.fromCharCode(10);
+	writeFileSync(join(cwd, "package.json"), "{}" + lf);
+	const harness = armSessionStartWiring(t);
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown): void => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	t.after(() => process.off("unhandledRejection", onUnhandled));
+	armExposureEnsureForTest({ read: () => "{}", write: () => {}, list: () => {
+		throw new Error("EACCES");
+	} });
+	const { notices } = harness.fire(cwd);
+	await awaitWarmTail(notices);
+	assert.deepEqual(unhandled, []);
+});
+
+test("the mcp.json exposure patch runs before the overlay is written", (t) => {
+	withoutChildEnv(t);
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const pi = {
+		registerTool() {
+			/* the registered tool shape is covered above */
+		},
+		on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+			handlers.set(event, handler);
+		},
+	} as unknown as ExtensionAPI;
+	codeGraphTools(pi);
+	const sessionStart = handlers.get("session_start") as (event: unknown, ctx: unknown) => void;
+	const ctx = { cwd: workspace(t) } as ExtensionContext;
+
+	// Distinct homes, so each of the four writes names a different file: the two mcp.json
+	// targets, then the two overlays.
 	const piHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-pihome-")));
 	const shellHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-pi-codegraph-shellhome-")));
 	t.after(() => {
 		rmSync(piHome, { recursive: true, force: true });
 		rmSync(shellHome, { recursive: true, force: true });
 	});
-	const previousPiAgentHome = process.env.GENTLE_PI_AGENT_HOME;
-	const previousShellAgentHome = process.env.GENTLE_SHELL_HOME;
+	const names = ["GENTLE_PI_AGENT_HOME", "GENTLE_PI_CONFIG_HOME", "GENTLE_SHELL_HOME", "GENTLE_SHELL_CONFIG_HOME"] as const;
+	const previous = names.map((name) => process.env[name]);
 	process.env.GENTLE_PI_AGENT_HOME = piHome;
-	process.env.GENTLE_SHELL_HOME = shellHome;
+	process.env.GENTLE_PI_CONFIG_HOME = piHome;
+	process.env.GENTLE_SHELL_HOME = join(shellHome, ".gentle-shell", "agent");
+	delete process.env.GENTLE_SHELL_CONFIG_HOME;
 	t.after(() => {
-		if (previousPiAgentHome === undefined) delete process.env.GENTLE_PI_AGENT_HOME;
-		else process.env.GENTLE_PI_AGENT_HOME = previousPiAgentHome;
-		if (previousShellAgentHome === undefined) delete process.env.GENTLE_SHELL_HOME;
-		else process.env.GENTLE_SHELL_HOME = previousShellAgentHome;
+		names.forEach((name, index) => {
+			if (previous[index] === undefined) delete process.env[name];
+			else process.env[name] = previous[index];
+		});
 	});
 
-	const lf = String.fromCharCode(10);
-	const definition = ["---", "name: reviewer", "tools:", "  - read", "  - find", "---", "Prompt."].join(lf) + lf;
+	// An mcp.json that still lacks the exposure field, so the exposure patch writes both of them.
 	const mcpConfig = JSON.stringify({ mcpServers: { codegraph: { command: "codegraph", args: ["serve", "--mcp"] } } });
-	// One armed io answers both config steps the session start runs, the way production shares
-	// one filesystem: an mcp.json read feeds the exposure update, a definition read the tools update.
-	const definitionReads: string[] = [];
-	const definitionWrites: string[] = [];
-	armExposureEnsureForTest({
-		read: (path) => {
-			if (path.endsWith(".md")) {
-				definitionReads.push(path);
-				return definition;
-			}
-			return mcpConfig;
-		},
-		write: (path) => {
-			if (path.endsWith(".md")) definitionWrites.push(path);
-		},
-		list: (dir) => (dir.endsWith("agents") ? ["gentle-ai-reviewer.md"] : undefined),
-	});
+	const writes: string[] = [];
+	armExposureEnsureForTest({ read: () => mcpConfig, write: (path) => { writes.push(path); } });
 	t.after(() => armExposureEnsureForTest(undefined));
 
-	// A child session never patches the agent definitions: the parent session owns the update.
-	process.env.GENTLE_PI_AGENTS_CHILD = "1";
 	sessionStart({ reason: "reload" }, ctx);
-	sessionStart({ reason: "reload" }, ctx);
-	delete process.env.GENTLE_PI_AGENTS_CHILD;
-	assert.deepEqual(definitionReads, [], "a child session never reads an agent definition");
-	assert.deepEqual(definitionWrites, [], "a child session never writes an agent definition");
-
-	// The parent session updates each home's definitions exactly once; its second start is a no-op.
-	sessionStart({ reason: "reload" }, ctx);
-	sessionStart({ reason: "reload" }, ctx);
-	assert.deepEqual(definitionWrites, [join(piHome, "agents", "gentle-ai-reviewer.md"), join(shellHome, "agents", "gentle-ai-reviewer.md")], "each home's definition is written exactly once");
-	assert.equal(definitionReads.length, 4, "each definition is read once per update attempt (initial read plus the pre-publish re-verify)");
+	const overlay = join("agent-overlays.d", "pi-codegraph.json");
+	assert.deepEqual(writes, [
+		join(piHome, "mcp.json"),
+		join(shellHome, ".gentle-shell", "agent", "mcp.json"),
+		join(piHome, overlay),
+		join(shellHome, ".gentle-shell", "gentle-ai", overlay),
+	], "each mcp.json is patched before either overlay is written");
 });
 
 test("a refresh already in flight is awaited, never duplicated", async (t) => {

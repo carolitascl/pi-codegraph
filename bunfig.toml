@@ -1,0 +1,4 @@
+# bun test discovers test files under this root only. The scratch copies of other repositories
+# under tmp/ (gitignored) carry their own tests/*.test.ts and must never run with this project.
+[test]
+root = "./tests"
