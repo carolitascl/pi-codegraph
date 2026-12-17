@@ -33,8 +33,8 @@ The `codegraph` extension enforces the rules below at run time; this skill expla
 - The index directory ignores itself: `.codegraph/.gitignore` holds `*` and `!.gitignore`, so no root `.gitignore` change is needed, and a tracked `.gitignore` is never edited.
 - A linked git worktree without an index is seeded from its main checkout at session start.
 - A subagent child never creates, syncs or exposes an index: it queries through `mcp__codegraph__codegraph_explore` with `projectPath` set to its own cwd, and an init refusal there is expected. No sync runs in a child, so symbol hits can lag edits made since the parent's last search, while explore's source text is always re-read from disk.
-- When the codegraph binary was updated, `.codegraph` is deleted and rebuilt once, by the session that holds the init lease after the project's daemons stopped.
-- The session start says what happened: `CodeGraph updated <from> → <to>`, then `updating CodeGraph to <to>, rebuilding the index...` and `CodeGraph index rebuilt for <to>`; a check that could not run says `CodeGraph update skipped: <reason>`, and a start with nothing due says nothing.
+- When the codegraph binary was updated, `.codegraph` is deleted and rebuilt once, by the session that holds the init lease after the project's daemons stopped. A session start also detects an index whose `indexed_with_version` stamp in `project_metadata` differs from the running binary (a binary another process updated) and runs the same rebuild; an unreadable stamp rebuilds nothing.
+- The session start says what happened: `CodeGraph updated <from> → <to>`, then, for either trigger, `updating project CodeGraph index to latest version <to>...` and `CodeGraph index rebuilt for <to>`; a check that could not run says `CodeGraph update skipped: <reason>`, and a start with nothing due says nothing.
 - At session start, a missing codegraph binary is installed automatically (bun, then npm, then pnpm) and kept at the latest release; the registry is checked on every start, so a release published since the last check is still picked up.
 
 ## Environment overrides

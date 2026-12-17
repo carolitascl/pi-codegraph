@@ -32,7 +32,7 @@ test("codegraphUpdateNotice: nothing due is silent, never narrated", () => {
 
 test("indexStartNotice: the forced rebuild names the version it is rebuilding for", () => {
 	assert.deepEqual(indexStartNotice("init", { from: "1.6.5", to: "1.6.7" }), {
-		text: "updating CodeGraph to 1.6.7, rebuilding the index...",
+		text: "updating project CodeGraph index to latest version 1.6.7...",
 		level: "info",
 	});
 	assert.deepEqual(indexStartNotice("init"), {

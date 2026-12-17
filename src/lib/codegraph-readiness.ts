@@ -9,7 +9,7 @@ import { daemonFor, daemonHealth, daemonRegistryReadable, liveDaemons, mcpCallRe
 import type { DaemonInfo } from "./codegraph-daemon.ts";
 import { codegraphDirectStartEnv, codegraphEntryArgs, resolveCodegraphEntry } from "./codegraph-cli-resolve.ts";
 import type { CodegraphEntry } from "./codegraph-cli-resolve.ts";
-import { ensureCodegraphInstalled, ensureCodegraphLatest, type CodegraphUpdateCheck, type InstallOutcome } from "./codegraph-update.ts";
+import { codegraphVersionDiffers, ensureCodegraphInstalled, ensureCodegraphLatest, type CodegraphUpdateCheck, type InstallOutcome } from "./codegraph-update.ts";
 import { windowsTaskkillPath } from "./win32-taskkill.ts";
 import { pathEnvWithoutNetworkEntries } from "./win32-network-path.ts";
 import { acquireInitLock, codegraphWritingIndex, indexState, lockPathFor, readLeaseVerdict, syncLeaseHeldLive, tryAcquireSyncLease, type IndexState } from "./codegraph-lease.ts";
@@ -726,6 +726,46 @@ const rebuiltProjects = new Set<string>();
 
 const rebuildKey = (cwd: string, from: string, to: string): string => `${canonicalRoot(cwd)}\0${from}\0${to}`;
 
+/**
+ * The codegraph version that wrote the project's index: the indexed_with_version row of the
+ * database's project_metadata table, or undefined whenever no answer is readable — no database,
+ * a file that is not one, a locked or unreadable one, a table or row the CLI does not write. An
+ * unknown stamp never rebuilds anything. Read-only, so a live daemon's writer lock is untouched.
+ */
+export async function indexedWithVersion(cwd: string): Promise<string | undefined> {
+	try {
+		const { DatabaseSync } = await import("node:sqlite");
+		const db = new DatabaseSync(join(cwd, ".codegraph", "codegraph.db"), { readOnly: true });
+		try {
+			const row = db.prepare("SELECT value FROM project_metadata WHERE key = ?").get("indexed_with_version") as { value?: unknown } | undefined;
+			return typeof row?.value === "string" && row.value !== "" ? row.value : undefined;
+		} finally {
+			db.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The forced rebuild this pass owes, if any: the versions it moves between, or undefined when
+ * none is due. Only an index this session could rebuild qualifies (planIndexAction answers
+ * "init" for an absent one). An update that moved the binary in this process is due by its own
+ * from/to; otherwise the stamp the index database carries is compared with the running binary's
+ * version — the check already captured it, so no second probe is spawned — and a pass with no
+ * captured version (the on-demand bring-up, its checks off) compares nothing.
+ */
+async function forcedReindexDue(input: ReadinessInput, update: CodegraphUpdateCheck): Promise<{ from: string; to: string } | undefined> {
+	if (indexState(input.cwd) !== "present" || planIndexAction(input.cwd, "absent", input.isProjectRoot) !== "init") return undefined;
+	if (update.ran && update.from !== undefined && update.to !== undefined && update.from !== update.to) {
+		return { from: update.from, to: update.to };
+	}
+	if (update.version === undefined) return undefined;
+	const stamped = await indexedWithVersion(input.cwd);
+	if (stamped === undefined || !codegraphVersionDiffers(stamped, update.version)) return undefined;
+	return { from: stamped, to: update.version };
+}
+
 /** Whether this project already completed the forced rebuild for this exact update result. */
 function rebuildCompletedFor(cwd: string, from: string, to: string): boolean {
 	return rebuiltProjects.has(rebuildKey(cwd, from, to));
@@ -946,15 +986,17 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 			// A successful update that actually changed the binary version forces one rebuild of
 			// this project's index: the old binary's on-disk formats can outlive the binary, so the
 			// whole .codegraph folder is removed and the ordinary init path below rebuilds it under
-			// the init lock. The check's own from/to is the only trigger — no stamp is read or
-			// written — so a check that ran without moving the version deletes nothing. Both guards
+			// the init lock. Two triggers name that rebuild: an update that moved the binary in this
+			// process (the check's own from/to) and, when none ran, the version the index database
+			// stamps itself with (project_metadata.indexed_with_version) against the running binary,
+			// which covers a binary another process updated. A check that ran without moving the
+			// version, and an index whose stamp is unreadable or equal, delete nothing. Both guards
 			// stay: only an index this session could rebuild (planIndexAction answers "init" for an
 			// absent one) is ever removed, and the project's daemons are stopped first — the old
 			// daemon holds the old database open (a Windows file lock) and serves the old formats.
+			const reindexDue = await forcedReindexDue(input, update);
 			try {
-				if (update.ran && update.from !== undefined && update.to !== undefined && update.from !== update.to
-					&& indexState(input.cwd) === "present"
-					&& planIndexAction(input.cwd, "absent", input.isProjectRoot) === "init") {
+				if (reindexDue !== undefined) {
 					// The child gate read "absent" before the update check; an index that exists here was
 					// published by another session while this child waited, and it is that session's to
 					// own: the child stands down before the destructive branch, leaving the seed-or-init
@@ -965,7 +1007,7 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 					// invocation must also be spawnable — a Windows project path the cmd.exe fallback
 					// refuses (a literal percent) could never rebuild, so the index keeps its plan and
 					// the ordinary sync runs instead.
-					if (!rebuildCompletedFor(input.cwd, update.from, update.to)
+					if (!rebuildCompletedFor(input.cwd, reindexDue.from, reindexDue.to)
 						&& !replacementInitRefused(input.cwd, input.spawnSeam ?? realSpawnSeam)) {
 						// The init lease is taken BEFORE the old folder is deleted: without it another
 						// session sees the emptied path, acquires the lock, and starts its own init —
@@ -1009,7 +1051,7 @@ export function prepareReadiness(input: ReadinessInput): Promise<ReadinessResult
 									// Both leases now span the replacement init: the init branch releases the init
 									// lease like the plain init path's own lock, the pass finally releases the fence.
 									reindexLock = lock;
-									reindexed = { from: update.from, to: update.to };
+									reindexed = { from: reindexDue.from, to: reindexDue.to };
 								} else {
 									// A daemon nobody could prove gone still holds the old database open (a
 									// Windows file lock) and serves the old formats, or the delete itself failed:

@@ -1665,9 +1665,9 @@ export function codegraphUpdateNotice(outcome: { ran: boolean; from?: string; to
  */
 export function indexStartNotice(action: "init" | "sync", update?: { from: string; to: string }): { text: string; level: "info" } {
 	if (action === "sync") return { text: "syncing the CodeGraph index...", level: "info" };
-	// The forced rebuild follows an update that moved the binary: its start line names the version
-	// the new index will carry, instead of reading like a first creation.
-	if (update !== undefined) return { text: `updating CodeGraph to ${update.to}, rebuilding the index...`, level: "info" };
+	// The forced rebuild follows a binary version other than the one that wrote the index: its
+	// start line names the version the new index will carry, instead of reading like a first creation.
+	if (update !== undefined) return { text: `updating project CodeGraph index to latest version ${update.to}...`, level: "info" };
 	return { text: "initializing current repo for CodeGraph...", level: "info" };
 }
 

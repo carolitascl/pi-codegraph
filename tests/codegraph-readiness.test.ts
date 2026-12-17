@@ -5,6 +5,7 @@ import fsSync from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
@@ -54,6 +55,21 @@ function writeDb(cwd: string): void {
 	mkdirSync(join(cwd, ".codegraph"));
 	writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
 }
+
+/** An index database stamped with the codegraph version that wrote it, as the CLI records it in
+ * project_metadata; without a version the table carries no `indexed_with_version` row at all. */
+function writeStampedDb(cwd: string, version?: string): void {
+	mkdirSync(join(cwd, ".codegraph"));
+	const db = new DatabaseSync(join(cwd, ".codegraph", "codegraph.db"));
+	db.exec("CREATE TABLE project_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+	if (version !== undefined) {
+		db.prepare("INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?)").run("indexed_with_version", version, 1);
+	}
+	db.close();
+}
+
+/** The update check outcome of a session whose process ran no update and probed the running binary. */
+const binaryAt = (version: string): (() => Promise<CodegraphUpdateCheck>) => async () => ({ ran: false, version });
 
 /** git that fails the test WITH stderr instead of swallowing it. */
 function git(args: readonly string[], cwd: string): void {
@@ -4532,6 +4548,126 @@ test("prepareReadiness: an update check that ran without changing the binary ver
 	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "nothing was deleted from the index folder");
 	assert.deepEqual(events, [{ action: "sync", ok: true, daemonAlive: false }], "no update rides the report");
 	assert.deepEqual(deferrals, [], "an update that is not due defers nothing");
+});
+
+test("prepareReadiness: an index another codegraph version wrote is rebuilt although this process ran no update", async (t) => {
+	const cwd = dir(t, "update-stamp-differs");
+	writeStampedDb(cwd, "1.6.3");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const runs: string[] = [];
+	const folderGoneAtInit: boolean[] = [];
+	const starts: unknown[] = [];
+	const events: { action?: string; update?: unknown }[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		locksDir: dir(t, "update-stamp-differs-locks"),
+		installCheck: noInstallCheck,
+		updateCheck: binaryAt("1.6.4"),
+		onStart: (action, update) => starts.push({ action, update }),
+		onIndexed: (report) => events.push({ ...report }),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			if (args[0] === "init") {
+				folderGoneAtInit.push(existsSync(join(cwd, ".codegraph")));
+				mkdirSync(join(cwd, ".codegraph"), { recursive: true });
+				writeFileSync(join(cwd, ".codegraph", "codegraph.db"), "index");
+			}
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "init", ok: true, warm: "ok" }, "the stamp mismatch is a forced reindex, an ordinary init for the rest of the flow");
+	assert.deepEqual(runs, ["init -y"], "a fresh init replaced the stale index: no sync ran on it");
+	assert.deepEqual(folderGoneAtInit, [false], "the old index folder was removed before the replacement init started");
+	assert.deepEqual(starts, [{ action: "init", update: { from: "1.6.3", to: "1.6.4" } }], "the start announces the rebuild from the stamped version to the running binary's");
+	assert.equal(events.length, 1, "one index report rides the pass");
+	assert.equal(events[0].action, "init");
+	assert.deepEqual(events[0].update, { from: "1.6.3", to: "1.6.4" }, "the settled report carries the stamp-to-binary update");
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the database is the replacement init's");
+});
+
+test("prepareReadiness: an index stamped with the running codegraph version is left alone", async (t) => {
+	const cwd = dir(t, "update-stamp-matches");
+	writeStampedDb(cwd, "1.6.4");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const starts: unknown[] = [];
+	const runs: string[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		installCheck: noInstallCheck,
+		updateCheck: binaryAt("1.6.4"),
+		onStart: (action, update) => starts.push({ action, update }),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "a stamp equal to the running binary reindexes nothing: the ordinary sync runs");
+	assert.deepEqual(runs, ["sync -q"]);
+	assert.deepEqual(starts, [{ action: "sync", update: undefined }], "no update rides the start notice");
+	const db = new DatabaseSync(join(cwd, ".codegraph", "codegraph.db"), { readOnly: true });
+	const row = db.prepare("SELECT value FROM project_metadata WHERE key = ?").get("indexed_with_version");
+	db.close();
+	assert.equal(row?.value, "1.6.4", "the stamped database was not deleted or replaced");
+});
+
+test("prepareReadiness: an index whose version stamp cannot be read is never rebuilt", async (t) => {
+	const cwd = dir(t, "update-stamp-unreadable");
+	writeDb(cwd);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const deferrals: unknown[] = [];
+	const runs: string[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		installCheck: noInstallCheck,
+		updateCheck: binaryAt("1.6.4"),
+		onReindexDeferred: (reason) => deferrals.push(reason),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "a file that is not a database answers no stamp: nothing is rebuilt");
+	assert.deepEqual(runs, ["sync -q"]);
+	assert.equal(readFileSync(join(cwd, ".codegraph", "codegraph.db"), "utf8"), "index", "the unreadable index is left exactly as it was");
+	assert.deepEqual(deferrals, [], "nothing was due, so nothing was deferred");
+});
+
+test("prepareReadiness: an index with no version stamp row is left alone", async (t) => {
+	const cwd = dir(t, "update-stamp-missing");
+	writeStampedDb(cwd);
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const runs: string[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		installCheck: noInstallCheck,
+		updateCheck: binaryAt("1.6.4"),
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "an index nothing stamped a version into is never treated as stale");
+	assert.deepEqual(runs, ["sync -q"]);
+	assert.equal(indexState(cwd), "present", "the unstamped database is still there");
+});
+
+test("prepareReadiness: a pass with the checks off never consults the version stamp", async (t) => {
+	const cwd = dir(t, "update-stamp-checks-off");
+	writeStampedDb(cwd, "1.6.3");
+	writeFileSync(join(cwd, "package.json"), "{}\n");
+	const runs: string[] = [];
+	const result = await prepareReadiness(fakeInput(cwd, {
+		skipInstallAndUpdateChecks: true,
+		installCheck: async () => {
+			throw new Error("the install check must not run with the checks off");
+		},
+		updateCheck: async () => {
+			throw new Error("the update check must not run with the checks off");
+		},
+		run: async (args) => {
+			runs.push(args.join(" "));
+			return true;
+		},
+	}));
+	assert.deepEqual(result, { action: "sync", ok: true, warm: "ok" }, "the on-demand pass probes no binary version, so no stamp comparison can fire");
+	assert.deepEqual(runs, ["sync -q"]);
+	assert.equal(indexState(cwd), "present");
 });
 
 test("prepareReadiness: a failed update check leaves the readiness flow unchanged", async (t) => {
